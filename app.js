@@ -1,0 +1,1095 @@
+/* =========================================================================
+ * Leitor OMR + QR Code (Web PWA — Firefox / Chrome / Edge / Safari)
+ * Compatível 100% com gerador_provas.py (geometria TikZ + QR SHA-256/XOR)
+ * ========================================================================= */
+
+const OMR_ORIGIN_X = 15.0;
+const OMR_ORIGIN_Y = 15.0;
+const OMR_WIDTH_MM = 180.0;
+const OMR_HEIGHT_MM = 267.0;
+const BUBBLE_RADIUS_MM = 2.4;
+const LETTERS = "ABCDEFGHIJ";
+
+const PX_PER_MM = 5;
+const WARP_W = Math.round(OMR_WIDTH_MM * PX_PER_MM);   // 900 px
+const WARP_H = Math.round(OMR_HEIGHT_MM * PX_PER_MM);  // 1335 px
+
+// Limiares de calibração OMR (idênticos ao leitor_omr.py)
+const THRESH_MARKED_ABS = 0.28;
+const THRESH_MARKED_DELTA = 0.14;
+const THRESH_WEAK_ABS = 0.19;
+const THRESH_WEAK_DELTA = 0.08;
+const MIN_GAP_TOP2 = 0.11;
+
+const STORAGE_RESULTS_KEY = "omr_saved_results_v1";
+const STORAGE_CONFIG_KEY = "omr_config_v1";
+
+let metaData = null;
+let savedResults = [];
+let currentRecordId = null;
+
+// -------------------------------------------------------------------------
+// Inicialização do OpenCV.js e Service Worker
+// -------------------------------------------------------------------------
+function waitForOpenCV() {
+  return new Promise((resolve, reject) => {
+    const start = Date.now();
+    const check = () => {
+      if (typeof cv !== "undefined") {
+        if (typeof cv.Mat === "function") {
+          resolve();
+          return;
+        }
+        if (cv instanceof Promise) {
+          cv.then(() => resolve()).catch(reject);
+          return;
+        }
+        if (typeof cv.onRuntimeInitialized !== "undefined" || typeof cv === "object") {
+          const prev = cv.onRuntimeInitialized;
+          cv.onRuntimeInitialized = () => {
+            if (typeof prev === "function") prev();
+            resolve();
+          };
+          return;
+        }
+      }
+      if (Date.now() - start > 45000) {
+        reject(new Error("Tempo esgotado ao carregar OpenCV.js. Verifique sua conexão."));
+        return;
+      }
+      setTimeout(check, 150);
+    };
+    check();
+  });
+}
+
+if ("serviceWorker" in navigator) {
+  window.addEventListener("load", () => {
+    navigator.serviceWorker.register("./sw.js").catch(() => {});
+  });
+}
+
+// -------------------------------------------------------------------------
+// Decodificação do QR Code (SHA-256 + XOR + Base64URL)
+// -------------------------------------------------------------------------
+async function keystream(secret, salt, length) {
+  if (!window.crypto || !window.crypto.subtle) {
+    throw new Error(
+      "Web Crypto API indisponível. Abra o site em HTTPS (GitHub Pages/Netlify) ou em localhost."
+    );
+  }
+  const enc = new TextEncoder();
+  const out = new Uint8Array(length);
+  let offset = 0;
+  let counter = 0;
+
+  while (offset < length) {
+    const data = enc.encode(`${secret}|${salt}|${counter}`);
+    const hashBuf = await crypto.subtle.digest("SHA-256", data);
+    const block = new Uint8Array(hashBuf);
+    const take = Math.min(block.length, length - offset);
+    out.set(block.subarray(0, take), offset);
+    offset += take;
+    counter++;
+  }
+  return out;
+}
+
+function b64UrlToBytes(token) {
+  let b64 = token.replace(/-/g, "+").replace(/_/g, "/");
+  while (b64.length % 4 !== 0) b64 += "=";
+  const bin = atob(b64);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return bytes;
+}
+
+async function decodeQrToken(token, secret, examId, variantCode) {
+  const xored = b64UrlToBytes(token);
+  const stream = await keystream(secret, `${examId}|${variantCode}`, xored.length);
+  const raw = new Uint8Array(xored.length);
+  for (let i = 0; i < xored.length; i++) raw[i] = xored[i] ^ stream[i];
+
+  let plain = "";
+  for (let i = 0; i < raw.length; i++) {
+    if (raw[i] > 127) {
+      throw new Error("Chave secreta inválida para o QR Code lido.");
+    }
+    plain += String.fromCharCode(raw[i]);
+  }
+
+  const parts = plain.split(";");
+  const ansStr = parts[0];
+  if (!ansStr || [...ansStr].some((ch) => !LETTERS.includes(ch))) {
+    throw new Error("Gabarito inválido. Confira se a chave secreta coincide com a do gerador.");
+  }
+
+  const answers = [...ansStr];
+  let weights = new Array(answers.length).fill(1.0);
+  let examValue = null;
+
+  if (parts.length >= 2 && parts[1]) {
+    weights = parts[1].split(",").map(Number);
+    if (weights.length !== answers.length || weights.some((w) => !Number.isFinite(w) || w <= 0)) {
+      throw new Error("Pesos inválidos no QR Code.");
+    }
+  }
+  if (parts.length >= 3 && parts[2]) {
+    const val = Number(parts[2]);
+    if (!Number.isFinite(val) || val <= 0) throw new Error("Valor total inválido no QR Code.");
+    examValue = val;
+  }
+
+  return { answers, weights, examValue };
+}
+
+function fallbackBubbleLayout(numQuestions, maxChoices = 5) {
+  let cols, colXs, dx, dy;
+  if (numQuestions <= 20) {
+    cols = 1; colXs = [62.0]; dx = 11.0; dy = 9.0;
+  } else if (numQuestions <= 40) {
+    cols = 2; colXs = [28.0, 114.0]; dx = 10.0; dy = 9.0;
+  } else {
+    cols = 3; colXs = [20.0, 79.0, 138.0]; dx = 8.5; dy = 9.0;
+  }
+
+  const rowsPerCol = Math.ceil(numQuestions / cols);
+  const gridTopY = 82.0;
+  const numToFirstDx = 12.0;
+  const bubbles = {};
+
+  for (let qIdx = 0; qIdx < numQuestions; qIdx++) {
+    const col = Math.floor(qIdx / rowsPerCol);
+    const row = qIdx % rowsPerCol;
+    const baseX = colXs[col];
+    const cy = gridTopY + row * dy;
+    const qKey = String(qIdx + 1).padStart(2, "0");
+    bubbles[qKey] = {};
+    for (let k = 0; k < maxChoices; k++) {
+      const cx = baseX + numToFirstDx + k * dx;
+      bubbles[qKey][LETTERS[k]] = {
+        u: (cx - OMR_ORIGIN_X) / OMR_WIDTH_MM,
+        v: (cy - OMR_ORIGIN_Y) / OMR_HEIGHT_MM,
+      };
+    }
+  }
+
+  return {
+    bubble_radius_u: BUBBLE_RADIUS_MM / OMR_WIDTH_MM,
+    bubble_radius_v: BUBBLE_RADIUS_MM / OMR_HEIGHT_MM,
+    bubbles,
+  };
+}
+
+// -------------------------------------------------------------------------
+// Geometria e OpenCV.js (Fiduciais + Perspectiva)
+// -------------------------------------------------------------------------
+function orderPointsCW(pts) {
+  const cx = pts.reduce((s, p) => s + p.x, 0) / pts.length;
+  const cy = pts.reduce((s, p) => s + p.y, 0) / pts.length;
+  return [...pts].sort(
+    (a, b) => Math.atan2(a.y - cy, a.x - cx) - Math.atan2(b.y - cy, b.x - cx)
+  );
+}
+
+function isConvexQuad(pts) {
+  let pos = 0, neg = 0;
+  for (let i = 0; i < 4; i++) {
+    const p0 = pts[i];
+    const p1 = pts[(i + 1) % 4];
+    const p2 = pts[(i + 2) % 4];
+    const cross = (p1.x - p0.x) * (p2.y - p1.y) - (p1.y - p0.y) * (p2.x - p1.x);
+    if (cross > 0) pos++;
+    else if (cross < 0) neg++;
+  }
+  return pos === 4 || neg === 4;
+}
+
+function quadArea(pts) {
+  let sum = 0;
+  for (let i = 0; i < 4; i++) {
+    const p1 = pts[i];
+    const p2 = pts[(i + 1) % 4];
+    sum += p1.x * p2.y - p2.x * p1.y;
+  }
+  return 0.5 * Math.abs(sum);
+}
+
+function dist(a, b) {
+  return Math.hypot(a.x - b.x, a.y - b.y);
+}
+
+function concentricScore(grayMat, boxPts) {
+  const ordered = orderPointsCW(boxPts);
+  const src = cv.matFromArray(4, 1, cv.CV_32FC2, [
+    ordered[0].x, ordered[0].y,
+    ordered[1].x, ordered[1].y,
+    ordered[2].x, ordered[2].y,
+    ordered[3].x, ordered[3].y,
+  ]);
+  const dst = cv.matFromArray(4, 1, cv.CV_32FC2, [0, 0, 39, 0, 39, 39, 0, 39]);
+  const M = cv.getPerspectiveTransform(src, dst);
+  const patch = new cv.Mat();
+
+  try {
+    cv.warpPerspective(grayMat, patch, M, new cv.Size(40, 40));
+    const d = patch.data;
+
+    let outerSum = 0, outerCnt = 0;
+    let ringSum = 0, ringCnt = 0;
+    let centerSum = 0, centerCnt = 0;
+
+    for (let y = 0; y < 40; y++) {
+      for (let x = 0; x < 40; x++) {
+        const val = d[y * 40 + x];
+        const inOuter =
+          (y >= 1 && y < 6 && x >= 1 && x < 39) ||
+          (y >= 34 && y < 39 && x >= 1 && x < 39) ||
+          (x >= 1 && x < 6 && y >= 1 && y < 39) ||
+          (x >= 34 && x < 39 && y >= 1 && y < 39);
+        const inRingBox = y >= 9 && y < 31 && x >= 9 && x < 31;
+        const inInnerHole = y >= 14 && y < 26 && x >= 14 && x < 26;
+        const inCenter = y >= 16 && y < 24 && x >= 16 && x < 24;
+
+        if (inOuter) { outerSum += val; outerCnt++; }
+        if (inRingBox && !inInnerHole) { ringSum += val; ringCnt++; }
+        if (inCenter) { centerSum += val; centerCnt++; }
+      }
+    }
+    const outerVal = outerSum / outerCnt;
+    const ringVal = ringSum / ringCnt;
+    const centerVal = centerSum / centerCnt;
+    return (ringVal - outerVal) + (ringVal - centerVal);
+  } finally {
+    src.delete();
+    dst.delete();
+    M.delete();
+    patch.delete();
+  }
+}
+
+function findFiducialsAndWarp(rgbaMat) {
+  const hOrig = rgbaMat.rows;
+  const wOrig = rgbaMat.cols;
+  const maxSide = 1600;
+  const scale = Math.min(1.0, maxSide / Math.max(hOrig, wOrig));
+
+  const small = new cv.Mat();
+  const gray = new cv.Mat();
+  const blur = new cv.Mat();
+  const thresh = new cv.Mat();
+  const contours = new cv.MatVector();
+  const hierarchy = new cv.Mat();
+
+  try {
+    cv.resize(
+      rgbaMat,
+      small,
+      new cv.Size(Math.round(wOrig * scale), Math.round(hOrig * scale)),
+      0, 0,
+      cv.INTER_AREA
+    );
+    cv.cvtColor(small, gray, cv.COLOR_RGBA2GRAY);
+    cv.GaussianBlur(gray, blur, new cv.Size(5, 5), 0);
+
+    let block = Math.floor(Math.min(gray.rows, gray.cols) * 0.045) | 1;
+    block = Math.max(21, Math.min(block, 81));
+    cv.adaptiveThreshold(
+      blur, thresh, 255, cv.ADAPTIVE_THRESH_GAUSSIAN_C, cv.THRESH_BINARY_INV, block, 10
+    );
+
+    cv.findContours(thresh, contours, hierarchy, cv.RETR_EXTERNAL, cv.CHAIN_APPROX_SIMPLE);
+    const imgArea = gray.rows * gray.cols;
+    const candidates = [];
+
+    for (let i = 0; i < contours.size(); i++) {
+      const cnt = contours.get(i);
+      try {
+        const area = cv.contourArea(cnt);
+        if (area < imgArea * 0.00012 || area > imgArea * 0.02) continue;
+
+        const rect = cv.minAreaRect(cnt);
+        const rw = rect.size.width;
+        const rh = rect.size.height;
+        if (rw < 6 || rh < 6) continue;
+
+        const aspect = Math.min(rw, rh) / Math.max(rw, rh);
+        const extent = area / (rw * rh);
+        if (aspect < 0.65 || extent < 0.68) continue;
+
+        const boxPts = cv.RotatedRect.points(rect);
+        const cScore = concentricScore(gray, boxPts);
+
+        candidates.push({
+          center: { x: rect.center.x, y: rect.center.y },
+          area,
+          concentric: cScore,
+        });
+      } finally {
+        cnt.delete();
+      }
+    }
+
+    if (candidates.length < 4) {
+      throw new Error(
+        `Apenas ${candidates.length} marcadores candidatos encontrados. ` +
+        "Garanta que os 4 quadrados pretos de canto apareçam inteiros na foto."
+      );
+    }
+
+    candidates.sort((a, b) => b.area - a.area);
+    const pool = candidates.slice(0, 18);
+
+    let bestQuad = null;
+    let bestMetric = -1;
+
+    const n = pool.length;
+    for (let a = 0; a < n - 3; a++) {
+      for (let b = a + 1; b < n - 2; b++) {
+        for (let c = b + 1; c < n - 1; c++) {
+          for (let d = c + 1; d < n; d++) {
+            const combo = [pool[a], pool[b], pool[c], pool[d]];
+            const areas = combo.map((x) => x.area);
+            const maxA = Math.max(...areas);
+            const minA = Math.min(...areas);
+            if (maxA / minA > 2.8) continue;
+
+            const cx = combo.reduce((s, x) => s + x.center.x, 0) / 4;
+            const cy = combo.reduce((s, x) => s + x.center.y, 0) / 4;
+            const orderedCombo = [...combo].sort(
+              (u, v) =>
+                Math.atan2(u.center.y - cy, u.center.x - cx) -
+                Math.atan2(v.center.y - cy, v.center.x - cx)
+            );
+            const pts = orderedCombo.map((x) => x.center);
+
+            if (!isConvexQuad(pts)) continue;
+
+            const qArea = quadArea(pts);
+            const meanFArea = areas.reduce((s, x) => s + x, 0) / 4;
+            const areaRatio = qArea / meanFArea;
+            if (areaRatio < 160 || areaRatio > 1100) continue;
+
+            const edges = [
+              dist(pts[0], pts[1]),
+              dist(pts[1], pts[2]),
+              dist(pts[2], pts[3]),
+              dist(pts[3], pts[0]),
+            ];
+            if (Math.min(...edges) < 50) continue;
+
+            const r02 = edges[0] / edges[2];
+            const r13 = edges[1] / edges[3];
+            if (r02 < 0.55 || r02 > 1.8 || r13 < 0.55 || r13 > 1.8) continue;
+
+            const pairA = 0.5 * (edges[0] + edges[2]);
+            const pairB = 0.5 * (edges[1] + edges[3]);
+            const hwRatio = Math.min(pairA, pairB) / Math.max(pairA, pairB);
+            if (hwRatio < 0.42 || hwRatio > 0.9) continue;
+
+            const concSorted = orderedCombo.map((x) => x.concentric).sort((u, v) => v - u);
+            const concBonus = concSorted[0] > 40 && concSorted[0] - concSorted[1] > 25 ? 1.25 : 1.0;
+            const metric = qArea * concBonus;
+
+            if (metric > bestMetric) {
+              bestMetric = metric;
+              bestQuad = { pts, orderedCombo };
+            }
+          }
+        }
+      }
+    }
+
+    if (!bestQuad) {
+      throw new Error(
+        "Não foi possível alinhar os 4 marcadores de canto. " +
+        "Fotografe mais de frente, em local iluminado, sem cortar as bordas."
+      );
+    }
+
+    const { pts, orderedCombo } = bestQuad;
+    const d0 = dist(pts[0], pts[1]);
+    const d1 = dist(pts[1], pts[2]);
+    const d2 = dist(pts[2], pts[3]);
+    const d3 = dist(pts[3], pts[0]);
+
+    const shortStarts = d0 + d2 < d1 + d3 ? [0, 2] : [1, 3];
+    const tlIdx =
+      orderedCombo[shortStarts[0]].concentric >= orderedCombo[shortStarts[1]].concentric
+        ? shortStarts[0]
+        : shortStarts[1];
+
+    const srcArr = [];
+    for (let k = 0; k < 4; k++) {
+      const p = pts[(tlIdx + k) % 4];
+      srcArr.push(p.x / scale, p.y / scale);
+    }
+
+    const srcMat = cv.matFromArray(4, 1, cv.CV_32FC2, srcArr);
+    const dstMat = cv.matFromArray(4, 1, cv.CV_32FC2, [
+      0, 0,
+      WARP_W - 1, 0,
+      WARP_W - 1, WARP_H - 1,
+      0, WARP_H - 1,
+    ]);
+    const M = cv.getPerspectiveTransform(srcMat, dstMat);
+    const warped = new cv.Mat();
+
+    try {
+      cv.warpPerspective(rgbaMat, warped, M, new cv.Size(WARP_W, WARP_H), cv.INTER_CUBIC);
+      return warped;
+    } finally {
+      srcMat.delete();
+      dstMat.delete();
+      M.delete();
+    }
+  } finally {
+    small.delete();
+    gray.delete();
+    blur.delete();
+    thresh.delete();
+    contours.delete();
+    hierarchy.delete();
+  }
+}
+
+// -------------------------------------------------------------------------
+// Leitura do QR Code com jsQR (multi-navegador, inclui Firefox)
+// -------------------------------------------------------------------------
+function tryDecodeQrRoi(roiRgba) {
+  const cont = roiRgba.clone();
+  const gray = new cv.Mat();
+  const otsu = new cv.Mat();
+  const otsuRgba = new cv.Mat();
+
+  try {
+    // 1) Original RGBA
+    let qr = jsQR(new Uint8ClampedArray(cont.data), cont.cols, cont.rows, {
+      inversionAttempts: "attemptBoth",
+    });
+    if (qr && qr.data && qr.data.includes("|")) return qr.data.trim();
+
+    // 2) Binarizado Otsu (ajuda em baixa luz / sombra)
+    cv.cvtColor(cont, gray, cv.COLOR_RGBA2GRAY);
+    cv.threshold(gray, otsu, 0, 255, cv.THRESH_BINARY | cv.THRESH_OTSU);
+    cv.cvtColor(otsu, otsuRgba, cv.COLOR_GRAY2RGBA);
+
+    qr = jsQR(new Uint8ClampedArray(otsuRgba.data), otsuRgba.cols, otsuRgba.rows, {
+      inversionAttempts: "attemptBoth",
+    });
+    if (qr && qr.data && qr.data.includes("|")) return qr.data.trim();
+
+    return null;
+  } finally {
+    cont.delete();
+    gray.delete();
+    otsu.delete();
+    otsuRgba.delete();
+  }
+}
+
+function decodeQrWithOrientationCheck(warped) {
+  const x1 = Math.round(122 * PX_PER_MM);
+  const wRoi = Math.round((178 - 122) * PX_PER_MM);
+  const y1 = 0;
+  const hRoi = Math.round(52 * PX_PER_MM);
+
+  for (const rotated of [false, true]) {
+    let img = warped;
+    if (rotated) {
+      img = new cv.Mat();
+      cv.rotate(warped, img, cv.ROTATE_180);
+    }
+
+    const roi = img.roi(new cv.Rect(x1, y1, wRoi, hRoi));
+    let payload = tryDecodeQrRoi(roi);
+    roi.delete();
+
+    if (!payload) {
+      const topRoi = img.roi(new cv.Rect(0, 0, WARP_W, Math.round(WARP_H * 0.35)));
+      payload = tryDecodeQrRoi(topRoi);
+      topRoi.delete();
+    }
+
+    if (payload) {
+      if (rotated) warped.delete();
+      return { payload, warped: img };
+    }
+    if (rotated) img.delete();
+  }
+
+  throw new Error(
+    "QR Code não pôde ser lido. Aproxime um pouco mais a câmera ou melhore o foco."
+  );
+}
+
+// -------------------------------------------------------------------------
+// Normalização de Iluminação e Leitura de Bolhas OMR
+// -------------------------------------------------------------------------
+function preprocessForOMR(warpedRgba) {
+  const w = warpedRgba.cols;
+  const h = warpedRgba.rows;
+  const src = warpedRgba.data;
+
+  const inkMat = new cv.Mat(h, w, cv.CV_8UC1);
+  const bgMat = new cv.Mat();
+
+  try {
+    const ink = inkMat.data;
+    const total = w * h;
+    // Reforça tinta azul, preta e grafite (canais R e G com peso 0.45)
+    for (let i = 0; i < total; i++) {
+      const j = i * 4;
+      ink[i] = Math.round(0.45 * src[j] + 0.45 * src[j + 1] + 0.10 * src[j + 2]);
+    }
+
+    cv.GaussianBlur(inkMat, bgMat, new cv.Size(71, 71), 0, 0, cv.BORDER_DEFAULT);
+    const bg = bgMat.data;
+    const norm = new Uint8Array(total);
+
+    for (let i = 0; i < total; i++) {
+      const v = Math.round((ink[i] / Math.max(bg[i], 1)) * 255);
+      norm[i] = v > 255 ? 255 : v;
+    }
+    return norm;
+  } finally {
+    inkMat.delete();
+    bgMat.delete();
+  }
+}
+
+function measureBubbleScore(normGray, w, h, cx, cy, rPx) {
+  const rInner = Math.max(4, Math.round(rPx * 0.78));
+  const r2 = rInner * rInner;
+  const ix = Math.round(cx);
+  const iy = Math.round(cy);
+
+  const x1 = Math.max(0, ix - rInner);
+  const x2 = Math.min(w - 1, ix + rInner);
+  const y1 = Math.max(0, iy - rInner);
+  const y2 = Math.min(h - 1, iy + rInner);
+
+  let count = 0;
+  let darkCount = 0;
+  let sumVal = 0;
+
+  for (let y = y1; y <= y2; y++) {
+    const dy2 = (y - cy) * (y - cy);
+    const rowOff = y * w;
+    for (let x = x1; x <= x2; x++) {
+      const dx2 = (x - cx) * (x - cx);
+      if (dx2 + dy2 <= r2) {
+        const val = normGray[rowOff + x];
+        count++;
+        sumVal += val;
+        if (val < 190) darkCount++;
+      }
+    }
+  }
+  if (count === 0) return 0;
+
+  const darkRatio = darkCount / count;
+  const meanDarkness = 1.0 - sumVal / count / 255.0;
+  return Number((0.60 * darkRatio + 0.40 * meanDarkness).toFixed(4));
+}
+
+function median(arr) {
+  const s = [...arr].sort((a, b) => a - b);
+  const mid = Math.floor(s.length / 2);
+  return s.length % 2 === 0 ? 0.5 * (s[mid - 1] + s[mid]) : s[mid];
+}
+
+function resolveGradingScale(qrWeights, qrExamValue, loadedMeta, overrideValue) {
+  let weights = [...qrWeights];
+  let metaValue = null;
+
+  if (loadedMeta) {
+    if (Array.isArray(loadedMeta.weights) && loadedMeta.weights.length === weights.length) {
+      weights = loadedMeta.weights.map(Number);
+    }
+    if (loadedMeta.exam_value !== null && loadedMeta.exam_value !== undefined) {
+      metaValue = Number(loadedMeta.exam_value);
+    }
+  }
+
+  const hasCustomWeights = weights.some((w) => Math.abs(w - 1.0) > 1e-9);
+  let maxGrade;
+  if (overrideValue !== null) maxGrade = overrideValue;
+  else if (metaValue !== null) maxGrade = metaValue;
+  else if (qrExamValue !== null) maxGrade = qrExamValue;
+  else if (hasCustomWeights) maxGrade = weights.reduce((s, w) => s + w, 0);
+  else maxGrade = 100.0;
+
+  const sumW = weights.reduce((s, w) => s + w, 0);
+  const pointsPerQ = weights.map((w) => maxGrade * (w / sumW));
+  return { maxGrade, pointsPerQ };
+}
+
+// -------------------------------------------------------------------------
+// Carregamento da Imagem e Pipeline Principal
+// -------------------------------------------------------------------------
+function loadImageToCanvas(file) {
+  return new Promise((resolve, reject) => {
+    const url = URL.createObjectURL(file);
+    const img = new Image();
+    img.onload = () => {
+      URL.revokeObjectURL(url);
+      // Limita lado maior a 2400px para economizar memória RAM no celular
+      const maxDim = 2400;
+      const scale = Math.min(1.0, maxDim / Math.max(img.naturalWidth, img.naturalHeight));
+      const canvas = document.createElement("canvas");
+      canvas.width = Math.round(img.naturalWidth * scale);
+      canvas.height = Math.round(img.naturalHeight * scale);
+      const ctx = canvas.getContext("2d");
+      ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+      resolve(canvas);
+    };
+    img.onerror = () => {
+      URL.revokeObjectURL(url);
+      reject(new Error(`Não foi possível decodificar a imagem "${file.name}".`));
+    };
+    img.src = url;
+  });
+}
+
+async function processSheetFile(file) {
+  const secret = document.getElementById("secretInput").value;
+  const valorRaw = document.getElementById("valorInput").value.trim();
+  const overrideValue = valorRaw ? Number(valorRaw) : null;
+  const defaultChoices = Math.max(2, Math.min(10, Number(document.getElementById("choicesInput").value) || 5));
+
+  if (overrideValue !== null && (!Number.isFinite(overrideValue) || overrideValue <= 0)) {
+    throw new Error("O valor total informado deve ser maior que zero.");
+  }
+
+  const offscreen = await loadImageToCanvas(file);
+  const srcMat = cv.imread(offscreen);
+  let warped = null;
+
+  try {
+    warped = findFiducialsAndWarp(srcMat);
+    const qrResult = decodeQrWithOrientationCheck(warped);
+    warped = qrResult.warped;
+
+    const parts = qrResult.payload.split("|");
+    if (parts.length !== 4) {
+      throw new Error(`Formato inesperado no QR Code: "${qrResult.payload}"`);
+    }
+    const [examId, variantCode, copyCode, token] = parts;
+
+    const { answers: answerKey, weights: qrWeights, examValue: qrExamValue } =
+      await decodeQrToken(token, secret, examId, variantCode);
+
+    const numQuestions = answerKey.length;
+    const { maxGrade, pointsPerQ } = resolveGradingScale(
+      qrWeights,
+      qrExamValue,
+      metaData,
+      overrideValue
+    );
+
+    const geom =
+      metaData && metaData.omr_geometry && Object.keys(metaData.omr_geometry.bubbles || {}).length === numQuestions
+        ? metaData.omr_geometry
+        : fallbackBubbleLayout(numQuestions, defaultChoices);
+
+    const bubblesMap = geom.bubbles;
+    const rPx = Number(geom.bubble_radius_u) * (WARP_W - 1);
+    const normGray = preprocessForOMR(warped);
+
+    const readings = [];
+    const alerts = [];
+    let correctCount = 0;
+    let finalGrade = 0;
+
+    for (let qIdx = 0; qIdx < numQuestions; qIdx++) {
+      const qNum = qIdx + 1;
+      const qKey = String(qNum).padStart(2, "0");
+      const expectedLetter = answerKey[qIdx];
+      const qMaxPts = pointsPerQ[qIdx];
+      const qBubbles = bubblesMap[qKey];
+
+      const scores = {};
+      const coords = {};
+      for (const [letter, info] of Object.entries(qBubbles)) {
+        const cx = Number(info.u) * (WARP_W - 1);
+        const cy = Number(info.v) * (WARP_H - 1);
+        coords[letter] = { x: Math.round(cx), y: Math.round(cy) };
+        scores[letter] = measureBubbleScore(normGray, WARP_W, WARP_H, cx, cy, rPx);
+      }
+
+      const sortedItems = Object.entries(scores).sort((a, b) => b[1] - a[1]);
+      const baseline = median(Object.values(scores));
+      const [top1Letter, top1Score] = sortedItems[0];
+      const top2Score = sortedItems.length > 1 ? sortedItems[1][1] : 0;
+
+      const strong = sortedItems
+        .filter(([, sc]) => sc >= THRESH_MARKED_ABS && sc - baseline >= THRESH_MARKED_DELTA)
+        .map(([ltr]) => ltr);
+
+      const weak = sortedItems
+        .filter(
+          ([ltr, sc]) =>
+            !strong.includes(ltr) &&
+            sc >= THRESH_WEAK_ABS &&
+            sc - baseline >= THRESH_WEAK_DELTA
+        )
+        .map(([ltr]) => ltr);
+
+      let detected = null;
+      let status = "ERRO";
+      let earnedPts = 0;
+
+      if (strong.length === 1 && weak.length === 0 && top1Score - top2Score >= MIN_GAP_TOP2) {
+        detected = strong[0];
+        if (detected === expectedLetter) {
+          status = "OK";
+          correctCount++;
+          earnedPts = qMaxPts;
+          finalGrade += earnedPts;
+        } else {
+          status = "ERRO";
+        }
+      } else if (strong.length >= 2) {
+        status = "RASURA";
+        alerts.push(`Q${qKey}: dupla marcação (${strong.join(", ")})`);
+      } else if (strong.length === 0 && weak.length === 0) {
+        status = "BRANCO";
+        alerts.push(`Q${qKey}: em branco`);
+      } else {
+        status = "AMBIGUA";
+        const sus = [...strong, ...weak].join(", ") || top1Letter;
+        alerts.push(`Q${qKey}: marcação fraca/ambígua (${sus})`);
+      }
+
+      readings.push({
+        qNum,
+        expected: expectedLetter,
+        detected,
+        status,
+        maxPoints: qMaxPts,
+        earnedPoints: earnedPts,
+        scores,
+      });
+
+      // Desenho de diagnóstico (OpenCV.js usa RGBA!)
+      const expPt = coords[expectedLetter];
+      const radDraw = Math.round(rPx) + 3;
+      if (status === "OK") {
+        cv.circle(warped, new cv.Point(expPt.x, expPt.y), radDraw, new cv.Scalar(22, 163, 74, 255), 3);
+      } else if (status === "ERRO" && detected) {
+        const detPt = coords[detected];
+        cv.circle(warped, new cv.Point(detPt.x, detPt.y), radDraw, new cv.Scalar(220, 38, 38, 255), 3);
+        cv.circle(warped, new cv.Point(expPt.x, expPt.y), radDraw, new cv.Scalar(37, 99, 235, 255), 3);
+      } else {
+        const toMark = strong.length + weak.length > 0 ? [...strong, ...weak] : [expectedLetter];
+        for (const ltr of toMark) {
+          const pt = coords[ltr];
+          cv.circle(warped, new cv.Point(pt.x, pt.y), radDraw + 1, new cv.Scalar(245, 158, 11, 255), 3);
+        }
+      }
+    }
+
+    const scorePct = maxGrade > 0 ? (100.0 * finalGrade) / maxGrade : 0;
+
+    // Renderiza a folha anotada na tela
+    cv.imshow("previewCanvas", warped);
+
+    return {
+      id: `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+      timestamp: new Date().toISOString(),
+      fileName: file.name,
+      student: "",
+      examId,
+      variant: variantCode,
+      copyCode,
+      correctCount,
+      totalQuestions: numQuestions,
+      finalGrade: Number(finalGrade.toFixed(2)),
+      maxGrade: Number(maxGrade.toFixed(2)),
+      scorePct: Number(scorePct.toFixed(2)),
+      alerts,
+      responses: readings.map((r) => r.detected || "-").join(""),
+      readings,
+    };
+  } finally {
+    srcMat.delete();
+    if (warped) warped.delete();
+  }
+}
+
+// -------------------------------------------------------------------------
+// Interface, Persistência Local e Exportação CSV
+// -------------------------------------------------------------------------
+function setStatus(msg, type = "") {
+  const el = document.getElementById("processStatus");
+  el.textContent = msg;
+  el.className = `status-msg ${type}`.trim();
+  el.classList.remove("hidden");
+}
+
+function saveConfig() {
+  const cfg = {
+    secret: document.getElementById("secretInput").value,
+    valor: document.getElementById("valorInput").value,
+    choices: document.getElementById("choicesInput").value,
+  };
+  localStorage.setItem(STORAGE_CONFIG_KEY, JSON.stringify(cfg));
+}
+
+function loadConfig() {
+  try {
+    const cfg = JSON.parse(localStorage.getItem(STORAGE_CONFIG_KEY) || "null");
+    if (!cfg) return;
+    if (cfg.secret !== undefined) document.getElementById("secretInput").value = cfg.secret;
+    if (cfg.valor !== undefined) document.getElementById("valorInput").value = cfg.valor;
+    if (cfg.choices !== undefined) document.getElementById("choicesInput").value = cfg.choices;
+  } catch {}
+}
+
+function persistResults() {
+  // Não salva os scores detalhados no localStorage para mantê-lo leve
+  const slim = savedResults.map(({ readings, ...rest }) => rest);
+  localStorage.setItem(STORAGE_RESULTS_KEY, JSON.stringify(slim));
+}
+
+function loadResults() {
+  try {
+    savedResults = JSON.parse(localStorage.getItem(STORAGE_RESULTS_KEY) || "[]");
+  } catch {
+    savedResults = [];
+  }
+}
+
+function renderLastResult(res) {
+  currentRecordId = res.id;
+  document.getElementById("resultCard").classList.remove("hidden");
+  document.getElementById("studentInput").value = res.student || "";
+
+  document.getElementById("metricsBox").innerHTML = `
+    <div class="metric"><small>Exame</small><strong>${res.examId}</strong></div>
+    <div class="metric"><small>Variante / Cópia</small><strong>${res.variant} | ${res.copyCode}</strong></div>
+    <div class="metric"><small>Acertos</small><strong>${res.correctCount} / ${res.totalQuestions}</strong></div>
+    <div class="metric"><small>Nota Final</small><strong>${res.finalGrade.toFixed(2)} / ${res.maxGrade.toFixed(2)}</strong></div>
+    <div class="metric"><small>Aproveitamento</small><strong>${res.scorePct.toFixed(1)}%</strong></div>
+  `;
+
+  const alertsBox = document.getElementById("alertsBox");
+  if (res.alerts.length > 0) {
+    alertsBox.innerHTML = `<strong>Alertas para revisão (${res.alerts.length}):</strong><br>${res.alerts.join(" &bull; ")}`;
+    alertsBox.classList.remove("hidden");
+  } else {
+    alertsBox.classList.add("hidden");
+  }
+
+  const tbody = document.getElementById("detailBody");
+  tbody.innerHTML = res.readings
+    .map((r) => {
+      const scStr = Object.entries(r.scores)
+        .map(([k, v]) => `${k}:${v.toFixed(2)}`)
+        .join(" ");
+      return `<tr>
+        <td>${String(r.qNum).padStart(2, "0")}</td>
+        <td>${r.status}</td>
+        <td>${r.detected || "-"}</td>
+        <td>${r.expected}</td>
+        <td>${r.earnedPoints.toFixed(2)}/${r.maxPoints.toFixed(2)}</td>
+        <td style="font-family:monospace; font-size:0.78rem;">${scStr}</td>
+      </tr>`;
+    })
+    .join("");
+}
+
+function renderHistory() {
+  document.getElementById("countSaved").textContent = String(savedResults.length);
+  document.getElementById("btnExportCsv").disabled = savedResults.length === 0;
+  document.getElementById("btnClearAll").disabled = savedResults.length === 0;
+
+  const tbody = document.getElementById("historyBody");
+  if (savedResults.length === 0) {
+    tbody.innerHTML = `<tr><td colspan="8" style="color:var(--muted); text-align:center;">Nenhuma folha corrigida ainda.</td></tr>`;
+    return;
+  }
+
+  tbody.innerHTML = savedResults
+    .map((r) => {
+      const badge =
+        r.alerts.length === 0
+          ? `<span class="tag tag-ok">Limpa</span>`
+          : `<span class="tag tag-warn">${r.alerts.length} alerta(s)</span>`;
+      return `<tr>
+        <td>${r.student || "<span style='color:#9ca3af'>—</span>"}</td>
+        <td>${r.examId}</td>
+        <td>${r.variant}</td>
+        <td>${r.copyCode}</td>
+        <td>${r.correctCount}/${r.totalQuestions}</td>
+        <td><strong>${r.finalGrade.toFixed(2)}</strong>/${r.maxGrade.toFixed(2)}</td>
+        <td>${badge}</td>
+        <td><button class="btn btn-secondary" style="padding:4px 8px; font-size:0.78rem;" data-del="${r.id}">X</button></td>
+      </tr>`;
+    })
+    .join("");
+
+  tbody.querySelectorAll("button[data-del]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const id = btn.getAttribute("data-del");
+      savedResults = savedResults.filter((x) => x.id !== id);
+      persistResults();
+      renderHistory();
+    });
+  });
+}
+
+function exportCsv() {
+  const esc = (v) => `"${String(v ?? "").replace(/"/g, '""')}"`;
+  const header = [
+    "Aluno_Matricula",
+    "Exame",
+    "Variante",
+    "Copia",
+    "Acertos",
+    "Total_Questoes",
+    "Nota_Final",
+    "Valor_Maximo",
+    "Nota_Pct",
+    "Alertas",
+    "Respostas",
+    "Arquivo",
+  ];
+  const lines = [header.join(",")];
+  for (const r of savedResults) {
+    lines.push(
+      [
+        r.student,
+        r.examId,
+        r.variant,
+        r.copyCode,
+        r.correctCount,
+        r.totalQuestions,
+        r.finalGrade.toFixed(2),
+        r.maxGrade.toFixed(2),
+        r.scorePct.toFixed(2),
+        r.alerts.join(" | "),
+        r.responses,
+        r.fileName,
+      ]
+        .map(esc)
+        .join(",")
+    );
+  }
+  const blob = new Blob(["\uFEFF" + lines.join("\n")], { type: "text/csv;charset=utf-8;" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = `notas_omr_${new Date().toISOString().slice(0, 10)}.csv`;
+  a.click();
+  URL.revokeObjectURL(url);
+}
+
+async function handleFiles(fileList) {
+  const files = Array.from(fileList || []);
+  if (files.length === 0) return;
+
+  let okCount = 0;
+  let errCount = 0;
+  let lastErr = "";
+
+  for (let i = 0; i < files.length; i++) {
+    setStatus(`Processando ${i + 1}/${files.length}: ${files[i].name}...`);
+    try {
+      const res = await processSheetFile(files[i]);
+      savedResults.unshift(res);
+      persistResults();
+      renderLastResult(res);
+      renderHistory();
+      okCount++;
+    } catch (err) {
+      errCount++;
+      lastErr = err.message || String(err);
+    }
+  }
+
+  if (errCount === 0) {
+    setStatus(`Leitura concluída (${okCount} folha(s) processada(s)).`, "ok");
+  } else if (okCount > 0) {
+    setStatus(`${okCount} lida(s), ${errCount} falha(s). Último erro: ${lastErr}`, "error");
+  } else {
+    setStatus(`Falha na leitura: ${lastErr}`, "error");
+  }
+}
+
+// -------------------------------------------------------------------------
+// Eventos da Página
+// -------------------------------------------------------------------------
+document.addEventListener("DOMContentLoaded", async () => {
+  loadConfig();
+  loadResults();
+  renderHistory();
+
+  ["secretInput", "valorInput", "choicesInput"].forEach((id) => {
+    document.getElementById(id).addEventListener("change", saveConfig);
+  });
+
+  document.getElementById("metaInput").addEventListener("change", async (e) => {
+    const file = e.target.files?.[0];
+    if (!file) {
+      metaData = null;
+      document.getElementById("metaInfo").textContent = "";
+      return;
+    }
+    try {
+      metaData = JSON.parse(await file.text());
+      document.getElementById("metaInfo").textContent =
+        `JSON carregado: ${metaData.exam_id || ""} (${metaData.weights?.length || "?"} questões).`;
+    } catch {
+      metaData = null;
+      document.getElementById("metaInfo").textContent = "Erro ao ler exame_meta.json.";
+    }
+  });
+
+  const cameraInput = document.getElementById("cameraInput");
+  const galleryInput = document.getElementById("galleryInput");
+
+  document.getElementById("btnCamera").addEventListener("click", () => cameraInput.click());
+  document.getElementById("btnGallery").addEventListener("click", () => galleryInput.click());
+
+  cameraInput.addEventListener("change", (e) => {
+    handleFiles(e.target.files);
+    e.target.value = "";
+  });
+  galleryInput.addEventListener("change", (e) => {
+    handleFiles(e.target.files);
+    e.target.value = "";
+  });
+
+  document.getElementById("btnSaveStudent").addEventListener("click", () => {
+    if (!currentRecordId) return;
+    const name = document.getElementById("studentInput").value.trim();
+    const rec = savedResults.find((x) => x.id === currentRecordId);
+    if (rec) {
+      rec.student = name;
+      persistResults();
+      renderHistory();
+      setStatus(`Identificação salva para ${rec.copyCode}.`, "ok");
+    }
+  });
+
+  document.getElementById("btnExportCsv").addEventListener("click", exportCsv);
+  document.getElementById("btnClearAll").addEventListener("click", () => {
+    if (!confirm("Apagar todas as correções salvas neste aparelho?")) return;
+    savedResults = [];
+    persistResults();
+    renderHistory();
+    document.getElementById("resultCard").classList.add("hidden");
+  });
+
+  try {
+    await waitForOpenCV();
+    document.getElementById("cvStatus").textContent = "Pronto (OpenCV + jsQR)";
+    document.getElementById("btnCamera").disabled = false;
+    document.getElementById("btnGallery").disabled = false;
+  } catch (err) {
+    document.getElementById("cvStatus").textContent = "Erro ao carregar";
+    setStatus(err.message, "error");
+  }
+});
