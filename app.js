@@ -1,6 +1,7 @@
 /* =========================================================================
  * Leitor OMR + QR Code (Web PWA — Firefox / Chrome / Edge / Safari)
  * Compatível 100% com gerador_variantes.py (geometria TikZ + QR SHA-256/XOR)
+ * Inclui tolerância a molduras/bordas e alinhamento ao vivo via getUserMedia
  * ========================================================================= */
 
 const OMR_ORIGIN_X = 15.0;
@@ -27,6 +28,12 @@ const STORAGE_CONFIG_KEY = "omr_config_v1";
 let metaData = null;
 let savedResults = [];
 let currentRecordId = null;
+
+// Estado da câmera ao vivo
+let liveStream = null;
+let liveRafId = null;
+let liveRunning = false;
+let lastLiveQuad = null; // 4 pontos no espaço do liveVideo / liveCanvas
 
 // -------------------------------------------------------------------------
 // Inicialização do OpenCV.js e Service Worker
@@ -183,7 +190,7 @@ function fallbackBubbleLayout(numQuestions, maxChoices = 5) {
 }
 
 // -------------------------------------------------------------------------
-// Geometria e OpenCV.js (Quadros Fiduciais de Canto + Perspectiva)
+// Geometria e OpenCV.js (Fiduciais Tolerantes a Moldura + Orientação)
 // -------------------------------------------------------------------------
 function orderPointsCW(pts) {
   const cx = pts.reduce((s, p) => s + p.x, 0) / pts.length;
@@ -269,10 +276,13 @@ function concentricScore(grayMat, boxPts) {
   }
 }
 
-function findFiducialsAndWarp(rgbaMat) {
+/**
+ * Detecta os 4 marcadores fiduciais mesmo na presença de moldura escura externa.
+ * Retorna { quadPts (no espaço original de rgbaMat), orderedCombo } ou null se não achar.
+ */
+function detectFiducialQuad(rgbaMat, maxSide = 1400) {
   const hOrig = rgbaMat.rows;
   const wOrig = rgbaMat.cols;
-  const maxSide = 1600;
   const scale = Math.min(1.0, maxSide / Math.max(hOrig, wOrig));
 
   const small = new cv.Mat();
@@ -301,18 +311,31 @@ function findFiducialsAndWarp(rgbaMat) {
 
     cv.findContours(thresh, contours, hierarchy, cv.RETR_EXTERNAL, cv.CHAIN_APPROX_SIMPLE);
     const imgArea = gray.rows * gray.cols;
+    const margin = Math.max(4, Math.round(Math.min(gray.rows, gray.cols) * 0.012));
     const candidates = [];
 
     for (let i = 0; i < contours.size(); i++) {
       const cnt = contours.get(i);
       try {
         const area = cv.contourArea(cnt);
-        if (area < imgArea * 0.0001 || area > imgArea * 0.025) continue;
+        if (area < imgArea * 0.00008 || area > imgArea * 0.025) continue;
 
         const rect = cv.minAreaRect(cnt);
         const rw = rect.size.width;
         const rh = rect.size.height;
-        if (rw < 6 || rh < 6) continue;
+        if (rw < 5 || rh < 5) continue;
+
+        // Ignora contornos que encostam na borda externa da imagem (ex.: moldura cortada)
+        const cx = rect.center.x;
+        const cy = rect.center.y;
+        if (
+          cx < margin ||
+          cy < margin ||
+          cx > gray.cols - margin ||
+          cy > gray.rows - margin
+        ) {
+          continue;
+        }
 
         const aspect = Math.min(rw, rh) / Math.max(rw, rh);
         const extent = area / (rw * rh);
@@ -322,7 +345,7 @@ function findFiducialsAndWarp(rgbaMat) {
         const cScore = concentricScore(gray, boxPts);
 
         candidates.push({
-          center: { x: rect.center.x, y: rect.center.y },
+          center: { x: cx, y: cy },
           area,
           concentric: cScore,
         });
@@ -331,18 +354,11 @@ function findFiducialsAndWarp(rgbaMat) {
       }
     }
 
-    if (candidates.length < 4) {
-      throw new Error(
-        `Apenas ${candidates.length} marcadores candidatos encontrados. ` +
-        "Garanta que os 4 quadrados pretos de canto apareçam inteiros na foto."
-      );
-    }
+    if (candidates.length < 4) return null;
 
     candidates.sort((a, b) => b.area - a.area);
-    const pool = candidates.slice(0, 22);
-
-    // Razão geométrica esperada entre marcadores: 180 mm x 267 mm (~0.674)
-    const expectedRatio = OMR_WIDTH_MM / OMR_HEIGHT_MM;
+    const pool = candidates.slice(0, 24);
+    const expectedRatio = OMR_WIDTH_MM / OMR_HEIGHT_MM; // ~0.674
 
     let bestQuad = null;
     let bestMetric = -1;
@@ -356,25 +372,21 @@ function findFiducialsAndWarp(rgbaMat) {
             const areas = combo.map((x) => x.area);
             const maxA = Math.max(...areas);
             const minA = Math.min(...areas);
-            if (maxA / minA > 3.2) continue;
+            if (maxA / minA > 3.5) continue;
 
-            const cx = combo.reduce((s, x) => s + x.center.x, 0) / 4;
-            const cy = combo.reduce((s, x) => s + x.center.y, 0) / 4;
-            const orderedCombo = [...combo].sort(
-              (u, v) =>
-                Math.atan2(u.center.y - cy, u.center.x - cx) -
-                Math.atan2(v.center.y - cy, v.center.x - cx)
+            const orderedCombo = orderPointsCW(combo.map((x) => ({ x: x.center.x, y: x.center.y, _raw: x }))).map(
+              (p) => p._raw
             );
             const pts = orderedCombo.map((x) => x.center);
 
             if (!isConvexQuad(pts)) continue;
 
             const qArea = quadArea(pts);
-            if (qArea < imgArea * 0.14) continue;
+            if (qArea < imgArea * 0.12) continue;
 
             const meanFArea = areas.reduce((s, x) => s + x, 0) / 4;
             const areaRatio = qArea / meanFArea;
-            if (areaRatio < 150 || areaRatio > 1300) continue;
+            if (areaRatio < 140 || areaRatio > 1400) continue;
 
             const edges = [
               dist(pts[0], pts[1]),
@@ -382,77 +394,37 @@ function findFiducialsAndWarp(rgbaMat) {
               dist(pts[2], pts[3]),
               dist(pts[3], pts[0]),
             ];
-            if (Math.min(...edges) < 45) continue;
+            if (Math.min(...edges) < 40) continue;
 
             const r02 = edges[0] / edges[2];
             const r13 = edges[1] / edges[3];
-            if (r02 < 0.55 || r02 > 1.8 || r13 < 0.55 || r13 > 1.8) continue;
+            if (r02 < 0.50 || r02 > 2.0 || r13 < 0.50 || r13 > 2.0) continue;
 
             const pairA = 0.5 * (edges[0] + edges[2]);
             const pairB = 0.5 * (edges[1] + edges[3]);
-            const hwRatio = Math.min(pairA, pairB) / Math.max(pairA, pairB);
-            if (hwRatio < 0.50 || hwRatio > 0.84) continue;
+            const shortSide = Math.min(pairA, pairB);
+            const longSide = Math.max(pairA, pairB);
+            const hwRatio = shortSide / longSide;
+            if (hwRatio < 0.48 || hwRatio > 0.86) continue;
 
-            const ratioFit = Math.max(0.2, 1.0 - Math.abs(hwRatio - expectedRatio));
+            const ratioFit = Math.max(0.25, 1.0 - Math.abs(hwRatio - expectedRatio));
             const concSorted = orderedCombo.map((x) => x.concentric).sort((u, v) => v - u);
-            const concBonus = concSorted[0] > 35 && concSorted[0] - concSorted[1] > 20 ? 1.25 : 1.0;
+            const concBonus = concSorted[0] > 30 && concSorted[0] - concSorted[1] > 15 ? 1.3 : 1.0;
             const metric = qArea * ratioFit * concBonus;
 
             if (metric > bestMetric) {
               bestMetric = metric;
-              bestQuad = { pts, orderedCombo };
+              bestQuad = {
+                ptsOrig: pts.map((p) => ({ x: p.x / scale, y: p.y / scale })),
+                orderedCombo,
+              };
             }
           }
         }
       }
     }
 
-    if (!bestQuad) {
-      throw new Error(
-        "Não foi possível alinhar os 4 marcadores de canto. " +
-        "Fotografe mais de frente, em local iluminado, sem cortar as bordas."
-      );
-    }
-
-    const { pts, orderedCombo } = bestQuad;
-    const d0 = dist(pts[0], pts[1]);
-    const d1 = dist(pts[1], pts[2]);
-    const d2 = dist(pts[2], pts[3]);
-    const d3 = dist(pts[3], pts[0]);
-
-    // Em um retângulo 180 x 267, os lados curtos têm ~180 mm e os longos ~267 mm.
-    // Se pts[0]..pts[3] estiverem em sentido horário começando em algum canto:
-    // d0 e d2 são lados opostos; d1 e d3 são os outros dois lados opostos.
-    const shortStarts = d0 + d2 < d1 + d3 ? [0, 2] : [1, 3];
-    const tlIdx =
-      orderedCombo[shortStarts[0]].concentric >= orderedCombo[shortStarts[1]].concentric
-        ? shortStarts[0]
-        : shortStarts[1];
-
-    const srcArr = [];
-    for (let k = 0; k < 4; k++) {
-      const p = pts[(tlIdx + k) % 4];
-      srcArr.push(p.x / scale, p.y / scale);
-    }
-
-    const srcMat = cv.matFromArray(4, 1, cv.CV_32FC2, srcArr);
-    const dstMat = cv.matFromArray(4, 1, cv.CV_32FC2, [
-      0, 0,
-      WARP_W - 1, 0,
-      WARP_W - 1, WARP_H - 1,
-      0, WARP_H - 1,
-    ]);
-    const M = cv.getPerspectiveTransform(srcMat, dstMat);
-    const warped = new cv.Mat();
-
-    try {
-      cv.warpPerspective(rgbaMat, warped, M, new cv.Size(WARP_W, WARP_H), cv.INTER_CUBIC);
-      return warped;
-    } finally {
-      srcMat.delete();
-      dstMat.delete();
-      M.delete();
-    }
+    return bestQuad;
   } finally {
     small.delete();
     gray.delete();
@@ -463,8 +435,55 @@ function findFiducialsAndWarp(rgbaMat) {
   }
 }
 
+function findFiducialsAndWarp(rgbaMat) {
+  const quad = detectFiducialQuad(rgbaMat, 1600);
+  if (!quad) {
+    throw new Error(
+      "Não foi possível alinhar os 4 marcadores de canto. " +
+      "Fotografe mais de frente, em local iluminado, sem cortar as bordas."
+    );
+  }
+
+  const { ptsOrig, orderedCombo } = quad;
+  const d0 = dist(ptsOrig[0], ptsOrig[1]);
+  const d1 = dist(ptsOrig[1], ptsOrig[2]);
+  const d2 = dist(ptsOrig[2], ptsOrig[3]);
+  const d3 = dist(ptsOrig[3], ptsOrig[0]);
+
+  const shortStarts = d0 + d2 < d1 + d3 ? [0, 2] : [1, 3];
+  const tlIdx =
+    orderedCombo[shortStarts[0]].concentric >= orderedCombo[shortStarts[1]].concentric
+      ? shortStarts[0]
+      : shortStarts[1];
+
+  const srcArr = [];
+  for (let k = 0; k < 4; k++) {
+    const p = ptsOrig[(tlIdx + k) % 4];
+    srcArr.push(p.x, p.y);
+  }
+
+  const srcMat = cv.matFromArray(4, 1, cv.CV_32FC2, srcArr);
+  const dstMat = cv.matFromArray(4, 1, cv.CV_32FC2, [
+    0, 0,
+    WARP_W - 1, 0,
+    WARP_W - 1, WARP_H - 1,
+    0, WARP_H - 1,
+  ]);
+  const M = cv.getPerspectiveTransform(srcMat, dstMat);
+  const warped = new cv.Mat();
+
+  try {
+    cv.warpPerspective(rgbaMat, warped, M, new cv.Size(WARP_W, WARP_H), cv.INTER_CUBIC);
+    return warped;
+  } finally {
+    srcMat.delete();
+    dstMat.delete();
+    M.delete();
+  }
+}
+
 // -------------------------------------------------------------------------
-// Leitura do QR Code com jsQR (multi-navegador, inclui Firefox)
+// Leitura do QR Code com jsQR + Verificação de Orientação (0° / 180°)
 // -------------------------------------------------------------------------
 function tryDecodeQrRoi(roiRgba) {
   const cont = roiRgba.clone();
@@ -633,7 +652,7 @@ function resolveGradingScale(qrWeights, qrExamValue, loadedMeta, overrideValue) 
 }
 
 // -------------------------------------------------------------------------
-// Carregamento da Imagem e Pipeline Principal
+// Processamento a partir de Canvas / Imagem
 // -------------------------------------------------------------------------
 function loadImageToCanvas(file) {
   return new Promise((resolve, reject) => {
@@ -658,7 +677,7 @@ function loadImageToCanvas(file) {
   });
 }
 
-async function processSheetFile(file) {
+async function processCanvasSource(sourceCanvas, fileName) {
   const secret = document.getElementById("secretInput").value;
   const valorRaw = document.getElementById("valorInput").value.trim();
   const overrideValue = valorRaw ? Number(valorRaw) : null;
@@ -668,8 +687,7 @@ async function processSheetFile(file) {
     throw new Error("O valor total informado deve ser maior que zero.");
   }
 
-  const offscreen = await loadImageToCanvas(file);
-  const srcMat = cv.imread(offscreen);
+  const srcMat = cv.imread(sourceCanvas);
   let warped = null;
 
   try {
@@ -703,7 +721,7 @@ async function processSheetFile(file) {
     const rPx = Number(geom.bubble_radius_u) * (WARP_W - 1);
     const normGray = preprocessForOMR(warped);
 
-    // Desenha uma grade fina de conferência das bolhas esperadas (ciano)
+    // Círculos cianos de conferência do alinhamento em todas as bolhas esperadas
     const radDraw = Math.round(rPx) + 3;
     for (let qIdx = 0; qIdx < numQuestions; qIdx++) {
       const qKey = String(qIdx + 1).padStart(2, "0");
@@ -711,7 +729,7 @@ async function processSheetFile(file) {
       for (const info of Object.values(qBubbles)) {
         const cx = Math.round(Number(info.u) * (WARP_W - 1));
         const cy = Math.round(Number(info.v) * (WARP_H - 1));
-        cv.circle(warped, new cv.Point(cx, cy), radDraw, new cv.Scalar(6, 182, 212, 180), 1);
+        cv.circle(warped, new cv.Point(cx, cy), radDraw, new cv.Scalar(6, 182, 212, 200), 1);
       }
     }
 
@@ -812,7 +830,7 @@ async function processSheetFile(file) {
     return {
       id: `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
       timestamp: new Date().toISOString(),
-      fileName: file.name,
+      fileName,
       student: "",
       examId,
       variant: variantCode,
@@ -830,6 +848,207 @@ async function processSheetFile(file) {
     srcMat.delete();
     if (warped) warped.delete();
   }
+}
+
+async function processSheetFile(file) {
+  const offscreen = await loadImageToCanvas(file);
+  return processCanvasSource(offscreen, file.name);
+}
+
+// -------------------------------------------------------------------------
+// Câmera ao Vivo com Alinhamento em Tempo Real (getUserMedia)
+// -------------------------------------------------------------------------
+function drawLiveOverlay(overlayCanvas, videoEl, quadPtsOrig, srcW, srcH) {
+  const dpr = window.devicePixelRatio || 1;
+  const dispW = overlayCanvas.clientWidth || videoEl.clientWidth || 640;
+  const dispH = overlayCanvas.clientHeight || videoEl.clientHeight || 480;
+  if (dispW <= 0 || dispH <= 0) return;
+
+  if (overlayCanvas.width !== Math.round(dispW * dpr) || overlayCanvas.height !== Math.round(dispH * dpr)) {
+    overlayCanvas.width = Math.round(dispW * dpr);
+    overlayCanvas.height = Math.round(dispH * dpr);
+  }
+
+  const ctx = overlayCanvas.getContext("2d");
+  ctx.save();
+  ctx.scale(dpr, dpr);
+  ctx.clearRect(0, 0, dispW, dispH);
+
+  // Calcula mapeamento object-fit: contain entre (srcW, srcH) e (dispW, dispH)
+  const scale = Math.min(dispW / srcW, dispH / srcH);
+  const drawW = srcW * scale;
+  const drawH = srcH * scale;
+  const offX = (dispW - drawW) * 0.5;
+  const offY = (dispH - drawH) * 0.5;
+
+  const toDisp = (p) => ({
+    x: offX + p.x * scale,
+    y: offY + p.y * scale,
+  });
+
+  if (quadPtsOrig && quadPtsOrig.length === 4) {
+    const pts = quadPtsOrig.map(toDisp);
+    ctx.strokeStyle = "#22c55e";
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.moveTo(pts[0].x, pts[0].y);
+    for (let i = 1; i < 4; i++) ctx.lineTo(pts[i].x, pts[i].y);
+    ctx.closePath();
+    ctx.stroke();
+
+    for (let i = 0; i < 4; i++) {
+      ctx.fillStyle = "#22c55e";
+      ctx.beginPath();
+      ctx.arc(pts[i].x, pts[i].y, 7, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.strokeStyle = "#06b6d4";
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.arc(pts[i].x, pts[i].y, 13, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+  } else {
+    // Guia suave enquanto procura os 4 quadros de alinhamento
+    const padX = drawW * 0.1;
+    const padY = drawH * 0.08;
+    const gx = offX + padX;
+    const gy = offY + padY;
+    const gw = drawW - 2 * padX;
+    const gh = drawH - 2 * padY;
+    const arm = Math.min(gw, gh) * 0.08;
+
+    ctx.strokeStyle = "rgba(6, 182, 212, 0.75)";
+    ctx.lineWidth = 2.5;
+    const corners = [
+      [gx, gy, 1, 1],
+      [gx + gw, gy, -1, 1],
+      [gx + gw, gy + gh, -1, -1],
+      [gx, gy + gh, 1, -1],
+    ];
+    for (const [cx, cy, dx, dy] of corners) {
+      ctx.beginPath();
+      ctx.moveTo(cx + dx * arm, cy);
+      ctx.lineTo(cx, cy);
+      ctx.lineTo(cx, cy + dy * arm);
+      ctx.stroke();
+    }
+  }
+
+  ctx.restore();
+}
+
+async function startLiveCamera() {
+  const liveWrap = document.getElementById("liveCameraWrap");
+  const videoEl = document.getElementById("liveVideo");
+  const overlayEl = document.getElementById("liveOverlay");
+  const badgeEl = document.getElementById("liveAlignBadge");
+
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    throw new Error("Câmera ao vivo não suportada neste navegador/contexto (use HTTPS ou Tirar Foto).");
+  }
+
+  stopLiveCamera();
+  liveStream = await navigator.mediaDevices.getUserMedia({
+    video: { facingMode: { ideal: "environment" }, width: { ideal: 1280 }, height: { ideal: 720 } },
+    audio: false,
+  });
+
+  videoEl.srcObject = liveStream;
+  liveWrap.classList.remove("hidden");
+  await videoEl.play();
+
+  const workCanvas = document.createElement("canvas");
+  const workCtx = workCanvas.getContext("2d", { willReadFrequently: true });
+  liveRunning = true;
+  lastLiveQuad = null;
+
+  let lastDetectTime = 0;
+
+  const tick = (now) => {
+    if (!liveRunning) return;
+
+    const vw = videoEl.videoWidth || 0;
+    const vh = videoEl.videoHeight || 0;
+
+    if (vw > 0 && vh > 0 && now - lastDetectTime > 140) {
+      lastDetectTime = now;
+      const targetW = Math.min(640, vw);
+      const targetH = Math.round((vh * targetW) / vw);
+      workCanvas.width = targetW;
+      workCanvas.height = targetH;
+      workCtx.drawImage(videoEl, 0, 0, targetW, targetH);
+
+      let frameMat = null;
+      try {
+        frameMat = cv.imread(workCanvas);
+        const found = detectFiducialQuad(frameMat, 640);
+        if (found) {
+          const sx = vw / targetW;
+          const sy = vh / targetH;
+          lastLiveQuad = found.ptsOrig.map((p) => ({ x: p.x * sx, y: p.y * sy }));
+          badgeEl.textContent = "4 marcadores alinhados — pronto para capturar";
+          badgeEl.className = "live-badge ok";
+        } else {
+          lastLiveQuad = null;
+          badgeEl.textContent = "Procurando os 4 quadros de alinhamento...";
+          badgeEl.className = "live-badge warn";
+        }
+      } catch {
+        lastLiveQuad = null;
+      } finally {
+        if (frameMat) frameMat.delete();
+      }
+
+      drawLiveOverlay(overlayEl, videoEl, lastLiveQuad, vw, vh);
+    }
+
+    liveRafId = requestAnimationFrame(tick);
+  };
+
+  liveRafId = requestAnimationFrame(tick);
+}
+
+function stopLiveCamera() {
+  liveRunning = false;
+  if (liveRafId !== null) {
+    cancelAnimationFrame(liveRafId);
+    liveRafId = null;
+  }
+  if (liveStream) {
+    for (const track of liveStream.getTracks()) track.stop();
+    liveStream = null;
+  }
+  const videoEl = document.getElementById("liveVideo");
+  if (videoEl) videoEl.srcObject = null;
+  const liveWrap = document.getElementById("liveCameraWrap");
+  if (liveWrap) liveWrap.classList.add("hidden");
+}
+
+async function captureFromLiveCamera() {
+  const videoEl = document.getElementById("liveVideo");
+  const vw = videoEl.videoWidth || 0;
+  const vh = videoEl.videoHeight || 0;
+  if (!liveStream || vw === 0 || vh === 0) {
+    throw new Error("Câmera ao vivo não está pronta.");
+  }
+
+  const maxDim = 2400;
+  const scale = Math.min(1.0, maxDim / Math.max(vw, vh));
+  const snapCanvas = document.createElement("canvas");
+  snapCanvas.width = Math.round(vw * scale);
+  snapCanvas.height = Math.round(vh * scale);
+  const ctx = snapCanvas.getContext("2d");
+  ctx.drawImage(videoEl, 0, 0, snapCanvas.width, snapCanvas.height);
+
+  stopLiveCamera();
+  setStatus("Processando captura ao vivo...", "");
+  const res = await processCanvasSource(snapCanvas, `camera_${new Date().toISOString().slice(11, 19).replace(/:/g, "-")}.jpg`);
+  savedResults.unshift(res);
+  persistResults();
+  renderLastResult(res);
+  renderHistory();
+  setStatus("Leitura concluída (captura ao vivo).", "ok");
 }
 
 // -------------------------------------------------------------------------
@@ -1063,6 +1282,32 @@ document.addEventListener("DOMContentLoaded", async () => {
   const cameraInput = document.getElementById("cameraInput");
   const galleryInput = document.getElementById("galleryInput");
 
+  const btnLiveCam = document.getElementById("btnLiveCam");
+  const btnSnapLive = document.getElementById("btnSnapLive");
+  const btnStopLive = document.getElementById("btnStopLive");
+
+  if (btnLiveCam) {
+    btnLiveCam.addEventListener("click", async () => {
+      try {
+        await startLiveCamera();
+      } catch (err) {
+        setStatus(err.message || String(err), "error");
+      }
+    });
+  }
+  if (btnSnapLive) {
+    btnSnapLive.addEventListener("click", async () => {
+      try {
+        await captureFromLiveCamera();
+      } catch (err) {
+        setStatus(err.message || String(err), "error");
+      }
+    });
+  }
+  if (btnStopLive) {
+    btnStopLive.addEventListener("click", () => stopLiveCamera());
+  }
+
   document.getElementById("btnCamera").addEventListener("click", () => cameraInput.click());
   document.getElementById("btnGallery").addEventListener("click", () => galleryInput.click());
 
@@ -1096,11 +1341,14 @@ document.addEventListener("DOMContentLoaded", async () => {
     document.getElementById("resultCard").classList.add("hidden");
   });
 
+  window.addEventListener("beforeunload", () => stopLiveCamera());
+
   try {
     await waitForOpenCV();
     document.getElementById("cvStatus").textContent = "Pronto (OpenCV + jsQR)";
     document.getElementById("btnCamera").disabled = false;
     document.getElementById("btnGallery").disabled = false;
+    if (btnLiveCam) btnLiveCam.disabled = false;
   } catch (err) {
     document.getElementById("cvStatus").textContent = "Erro ao carregar";
     setStatus(err.message, "error");
