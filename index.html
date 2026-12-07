@@ -99,6 +99,16 @@
     }
     .status-msg.error { background: #fef2f2; color: var(--err); }
     .status-msg.ok { background: #f0fdf4; color: var(--ok); }
+    .live-badge {
+      display: inline-block;
+      padding: 4px 10px;
+      border-radius: 999px;
+      font-size: 0.82rem;
+      font-weight: 600;
+      margin-bottom: 8px;
+    }
+    .live-badge.warn { background: #fef3c7; color: var(--warn); }
+    .live-badge.ok { background: #dcfce7; color: var(--ok); }
     .metrics {
       display: grid;
       grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
@@ -170,8 +180,13 @@
     <section class="card">
       <h2>2. Capturar ou Enviar Folha de Respostas</h2>
       <div class="actions">
-        <div id="liveCameraWrap" class="hidden" style="margin-top:12px;">
-        <div id="liveAlignBadge" class="live-badge warn" style="margin-bottom:8px; display:inline-block; padding:4px 10px; border-radius:999px; font-size:0.82rem; font-weight:600; background:#fef3c7; color:#b45309;">
+        <button id="btnLiveCam" class="btn btn-primary" type="button" disabled>Alinhamento ao Vivo</button>
+        <button id="btnCamera" class="btn btn-secondary" type="button" disabled>Tirar Foto (Câmera)</button>
+        <button id="btnGallery" class="btn btn-secondary" type="button" disabled>Escolher Foto(s) da Galeria</button>
+      </div>
+
+      <div id="liveCameraWrap" class="hidden" style="margin-top:12px;">
+        <div id="liveAlignBadge" class="live-badge warn">
           Procurando os 4 quadros de alinhamento...
         </div>
         <div style="position:relative; width:100%; max-height:65vh; background:#111827; border-radius:10px; overflow:hidden;">
@@ -183,9 +198,7 @@
           <button id="btnStopLive" class="btn btn-secondary" type="button">Fechar Câmera</button>
         </div>
       </div>
-        <button id="btnCamera" class="btn btn-primary" disabled>Tirar Foto (Câmera)</button>
-        <button id="btnGallery" class="btn btn-secondary" disabled>Escolher Foto(s) da Galeria</button>
-      </div>
+
       <input id="cameraInput" class="hidden" type="file" accept="image/*" capture="environment" />
       <input id="galleryInput" class="hidden" type="file" accept="image/*" multiple />
       <div id="processStatus" class="status-msg hidden"></div>
@@ -198,7 +211,7 @@
 
       <div class="student-row">
         <input id="studentInput" type="text" placeholder="Identificar aluno ou matrícula (opcional)..." />
-        <button id="btnSaveStudent" class="btn btn-secondary">Salvar Nome</button>
+        <button id="btnSaveStudent" class="btn btn-secondary" type="button">Salvar Nome</button>
       </div>
 
       <div id="alertsBox" class="alerts-box hidden"></div>
@@ -225,8 +238,8 @@
       <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:10px;">
         <h2 style="margin:0;">4. Correções Salvas (<span id="countSaved">0</span>)</h2>
         <div class="actions" style="margin-top:0;">
-          <button id="btnExportCsv" class="btn btn-primary" disabled>Exportar CSV</button>
-          <button id="btnClearAll" class="btn btn-danger" disabled>Limpar Tudo</button>
+          <button id="btnExportCsv" class="btn btn-primary" type="button" disabled>Exportar CSV</button>
+          <button id="btnClearAll" class="btn btn-danger" type="button" disabled>Limpar Tudo</button>
         </div>
       </div>
       <div class="table-scroll">
