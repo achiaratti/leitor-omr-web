@@ -1121,7 +1121,7 @@ function renderLastResult(res) {
 
   document.getElementById("metricsBox").innerHTML = `
     <div class="metric"><small>Exame</small><strong>${res.examId}</strong></div>
-    <div class="metric"><small>Variante / Cópia</small><strong>${res.variant} | ${res.copyCode}</strong></div>
+    <div class="metric"><small>Variante / Cópia</small><strong>${formatVariantLabel(res.variant)} | ${res.copyCode}</strong></div>
     <div class="metric"><small>Acertos</small><strong>${res.correctCount} / ${res.totalQuestions}</strong></div>
     <div class="metric"><small>Nota Final</small><strong>${res.finalGrade.toFixed(2)} / ${res.maxGrade.toFixed(2)}</strong></div>
     <div class="metric"><small>Aproveitamento</small><strong>${res.scorePct.toFixed(1)}%</strong></div>
@@ -1173,7 +1173,7 @@ function renderHistory() {
       return `<tr>
         <td>${r.student || "<span style='color:#9ca3af'>—</span>"}</td>
         <td>${r.examId}</td>
-        <td>${r.variant}</td>
+        <td>${formatVariantLabel(r.variant)}</td>
         <td>${r.copyCode}</td>
         <td>${r.correctCount}/${r.totalQuestions}</td>
         <td><strong>${r.finalGrade.toFixed(2)}</strong>/${r.maxGrade.toFixed(2)}</td>
@@ -1215,7 +1215,7 @@ function exportCsv() {
       [
         r.student,
         r.examId,
-        r.variant,
+       formatVariantLabel(r.variant),
         r.copyCode,
         r.correctCount,
         r.totalQuestions,
