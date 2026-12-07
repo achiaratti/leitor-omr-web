@@ -1,6 +1,6 @@
 /* =========================================================================
  * Leitor OMR + QR Code (Web PWA — Firefox / Chrome / Edge / Safari)
- * Compatível 100% com gerador_provas.py (geometria TikZ + QR SHA-256/XOR)
+ * Compatível 100% com gerador_variantes.py (geometria TikZ + QR SHA-256/XOR)
  * ========================================================================= */
 
 const OMR_ORIGIN_X = 15.0;
@@ -14,7 +14,7 @@ const PX_PER_MM = 5;
 const WARP_W = Math.round(OMR_WIDTH_MM * PX_PER_MM);   // 900 px
 const WARP_H = Math.round(OMR_HEIGHT_MM * PX_PER_MM);  // 1335 px
 
-// Limiares de calibração OMR (idênticos ao leitor_omr.py)
+// Limiares de calibração OMR
 const THRESH_MARKED_ABS = 0.28;
 const THRESH_MARKED_DELTA = 0.14;
 const THRESH_WEAK_ABS = 0.19;
@@ -154,7 +154,8 @@ function fallbackBubbleLayout(numQuestions, maxChoices = 5) {
   }
 
   const rowsPerCol = Math.ceil(numQuestions / cols);
-  const gridTopY = 82.0;
+  // Alinhado exatamente ao grid_top_y = 88.0 mm do gerador_variantes.py
+  const gridTopY = 88.0;
   const numToFirstDx = 12.0;
   const bubbles = {};
 
@@ -182,7 +183,7 @@ function fallbackBubbleLayout(numQuestions, maxChoices = 5) {
 }
 
 // -------------------------------------------------------------------------
-// Geometria e OpenCV.js (Fiduciais + Perspectiva)
+// Geometria e OpenCV.js (Quadros Fiduciais de Canto + Perspectiva)
 // -------------------------------------------------------------------------
 function orderPointsCW(pts) {
   const cx = pts.reduce((s, p) => s + p.x, 0) / pts.length;
@@ -306,7 +307,7 @@ function findFiducialsAndWarp(rgbaMat) {
       const cnt = contours.get(i);
       try {
         const area = cv.contourArea(cnt);
-        if (area < imgArea * 0.00012 || area > imgArea * 0.02) continue;
+        if (area < imgArea * 0.0001 || area > imgArea * 0.025) continue;
 
         const rect = cv.minAreaRect(cnt);
         const rw = rect.size.width;
@@ -315,7 +316,7 @@ function findFiducialsAndWarp(rgbaMat) {
 
         const aspect = Math.min(rw, rh) / Math.max(rw, rh);
         const extent = area / (rw * rh);
-        if (aspect < 0.65 || extent < 0.68) continue;
+        if (aspect < 0.65 || extent < 0.65) continue;
 
         const boxPts = cv.RotatedRect.points(rect);
         const cScore = concentricScore(gray, boxPts);
@@ -338,7 +339,10 @@ function findFiducialsAndWarp(rgbaMat) {
     }
 
     candidates.sort((a, b) => b.area - a.area);
-    const pool = candidates.slice(0, 18);
+    const pool = candidates.slice(0, 22);
+
+    // Razão geométrica esperada entre marcadores: 180 mm x 267 mm (~0.674)
+    const expectedRatio = OMR_WIDTH_MM / OMR_HEIGHT_MM;
 
     let bestQuad = null;
     let bestMetric = -1;
@@ -352,7 +356,7 @@ function findFiducialsAndWarp(rgbaMat) {
             const areas = combo.map((x) => x.area);
             const maxA = Math.max(...areas);
             const minA = Math.min(...areas);
-            if (maxA / minA > 2.8) continue;
+            if (maxA / minA > 3.2) continue;
 
             const cx = combo.reduce((s, x) => s + x.center.x, 0) / 4;
             const cy = combo.reduce((s, x) => s + x.center.y, 0) / 4;
@@ -366,9 +370,11 @@ function findFiducialsAndWarp(rgbaMat) {
             if (!isConvexQuad(pts)) continue;
 
             const qArea = quadArea(pts);
+            if (qArea < imgArea * 0.14) continue;
+
             const meanFArea = areas.reduce((s, x) => s + x, 0) / 4;
             const areaRatio = qArea / meanFArea;
-            if (areaRatio < 160 || areaRatio > 1100) continue;
+            if (areaRatio < 150 || areaRatio > 1300) continue;
 
             const edges = [
               dist(pts[0], pts[1]),
@@ -376,7 +382,7 @@ function findFiducialsAndWarp(rgbaMat) {
               dist(pts[2], pts[3]),
               dist(pts[3], pts[0]),
             ];
-            if (Math.min(...edges) < 50) continue;
+            if (Math.min(...edges) < 45) continue;
 
             const r02 = edges[0] / edges[2];
             const r13 = edges[1] / edges[3];
@@ -385,11 +391,12 @@ function findFiducialsAndWarp(rgbaMat) {
             const pairA = 0.5 * (edges[0] + edges[2]);
             const pairB = 0.5 * (edges[1] + edges[3]);
             const hwRatio = Math.min(pairA, pairB) / Math.max(pairA, pairB);
-            if (hwRatio < 0.42 || hwRatio > 0.9) continue;
+            if (hwRatio < 0.50 || hwRatio > 0.84) continue;
 
+            const ratioFit = Math.max(0.2, 1.0 - Math.abs(hwRatio - expectedRatio));
             const concSorted = orderedCombo.map((x) => x.concentric).sort((u, v) => v - u);
-            const concBonus = concSorted[0] > 40 && concSorted[0] - concSorted[1] > 25 ? 1.25 : 1.0;
-            const metric = qArea * concBonus;
+            const concBonus = concSorted[0] > 35 && concSorted[0] - concSorted[1] > 20 ? 1.25 : 1.0;
+            const metric = qArea * ratioFit * concBonus;
 
             if (metric > bestMetric) {
               bestMetric = metric;
@@ -413,6 +420,9 @@ function findFiducialsAndWarp(rgbaMat) {
     const d2 = dist(pts[2], pts[3]);
     const d3 = dist(pts[3], pts[0]);
 
+    // Em um retângulo 180 x 267, os lados curtos têm ~180 mm e os longos ~267 mm.
+    // Se pts[0]..pts[3] estiverem em sentido horário começando em algum canto:
+    // d0 e d2 são lados opostos; d1 e d3 são os outros dois lados opostos.
     const shortStarts = d0 + d2 < d1 + d3 ? [0, 2] : [1, 3];
     const tlIdx =
       orderedCombo[shortStarts[0]].concentric >= orderedCombo[shortStarts[1]].concentric
@@ -463,13 +473,11 @@ function tryDecodeQrRoi(roiRgba) {
   const otsuRgba = new cv.Mat();
 
   try {
-    // 1) Original RGBA
     let qr = jsQR(new Uint8ClampedArray(cont.data), cont.cols, cont.rows, {
       inversionAttempts: "attemptBoth",
     });
     if (qr && qr.data && qr.data.includes("|")) return qr.data.trim();
 
-    // 2) Binarizado Otsu (ajuda em baixa luz / sombra)
     cv.cvtColor(cont, gray, cv.COLOR_RGBA2GRAY);
     cv.threshold(gray, otsu, 0, 255, cv.THRESH_BINARY | cv.THRESH_OTSU);
     cv.cvtColor(otsu, otsuRgba, cv.COLOR_GRAY2RGBA);
@@ -537,7 +545,6 @@ function preprocessForOMR(warpedRgba) {
   try {
     const ink = inkMat.data;
     const total = w * h;
-    // Reforça tinta azul, preta e grafite (canais R e G com peso 0.45)
     for (let i = 0; i < total; i++) {
       const j = i * 4;
       ink[i] = Math.round(0.45 * src[j] + 0.45 * src[j + 1] + 0.10 * src[j + 2]);
@@ -634,7 +641,6 @@ function loadImageToCanvas(file) {
     const img = new Image();
     img.onload = () => {
       URL.revokeObjectURL(url);
-      // Limita lado maior a 2400px para economizar memória RAM no celular
       const maxDim = 2400;
       const scale = Math.min(1.0, maxDim / Math.max(img.naturalWidth, img.naturalHeight));
       const canvas = document.createElement("canvas");
@@ -696,6 +702,18 @@ async function processSheetFile(file) {
     const bubblesMap = geom.bubbles;
     const rPx = Number(geom.bubble_radius_u) * (WARP_W - 1);
     const normGray = preprocessForOMR(warped);
+
+    // Desenha uma grade fina de conferência das bolhas esperadas (ciano)
+    const radDraw = Math.round(rPx) + 3;
+    for (let qIdx = 0; qIdx < numQuestions; qIdx++) {
+      const qKey = String(qIdx + 1).padStart(2, "0");
+      const qBubbles = bubblesMap[qKey];
+      for (const info of Object.values(qBubbles)) {
+        const cx = Math.round(Number(info.u) * (WARP_W - 1));
+        const cy = Math.round(Number(info.v) * (WARP_H - 1));
+        cv.circle(warped, new cv.Point(cx, cy), radDraw, new cv.Scalar(6, 182, 212, 180), 1);
+      }
+    }
 
     const readings = [];
     const alerts = [];
@@ -772,9 +790,7 @@ async function processSheetFile(file) {
         scores,
       });
 
-      // Desenho de diagnóstico (OpenCV.js usa RGBA!)
       const expPt = coords[expectedLetter];
-      const radDraw = Math.round(rPx) + 3;
       if (status === "OK") {
         cv.circle(warped, new cv.Point(expPt.x, expPt.y), radDraw, new cv.Scalar(22, 163, 74, 255), 3);
       } else if (status === "ERRO" && detected) {
@@ -791,8 +807,6 @@ async function processSheetFile(file) {
     }
 
     const scorePct = maxGrade > 0 ? (100.0 * finalGrade) / maxGrade : 0;
-
-    // Renderiza a folha anotada na tela
     cv.imshow("previewCanvas", warped);
 
     return {
@@ -848,7 +862,6 @@ function loadConfig() {
 }
 
 function persistResults() {
-  // Não salva os scores detalhados no localStorage para mantê-lo leve
   const slim = savedResults.map(({ readings, ...rest }) => rest);
   localStorage.setItem(STORAGE_RESULTS_KEY, JSON.stringify(slim));
 }
