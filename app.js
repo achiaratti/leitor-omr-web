@@ -15,6 +15,20 @@ const PX_PER_MM = 5;
 const WARP_W = Math.round(OMR_WIDTH_MM * PX_PER_MM);   // 900 px
 const WARP_H = Math.round(OMR_HEIGHT_MM * PX_PER_MM);  // 1335 px
 
+const GREEK_BY_VARIANT = {
+  V1: "alpha",
+  V2: "beta",
+  V3: "gamma",
+  V4: "delta",
+  V5: "epsilon",
+  V6: "zeta",
+  V7: "eta",
+  V8: "theta",
+  V9: "iota",
+  V10: "kappa",
+};
+
+
 // Limiares de calibração OMR
 const THRESH_MARKED_ABS = 0.28;
 const THRESH_MARKED_DELTA = 0.14;
@@ -38,6 +52,13 @@ let lastLiveQuad = null; // 4 pontos no espaço do liveVideo / liveCanvas
 // -------------------------------------------------------------------------
 // Inicialização do OpenCV.js e Service Worker
 // -------------------------------------------------------------------------
+
+function formatVariantLabel(variantCode) {
+  const code = String(variantCode || "").trim().toUpperCase();
+  const greek = GREEK_BY_VARIANT[code];
+  return greek ? `${code} (${greek})` : code;
+}
+
 function waitForOpenCV() {
   return new Promise((resolve, reject) => {
     const start = Date.now();
