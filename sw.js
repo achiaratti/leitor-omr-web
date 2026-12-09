@@ -1,4 +1,4 @@
-const CACHE_NAME = "omr-pwa-v4";
+const CACHE_NAME = "omr-pwa-v5";
 const APP_SHELL = ["./", "./index.html", "./digit-model.js", "./app.js", "./manifest.json", "./icon.svg"];
 
 self.addEventListener("install", (event) => {
