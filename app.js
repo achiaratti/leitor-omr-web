@@ -390,76 +390,47 @@ function concentricScore(grayMat, boxPts) {
 }
 
 /**
- * Detecta os 4 marcadores fiduciais mesmo na presença de moldura escura externa.
- * Retorna { quadPts (no espaço original de rgbaMat), orderedCombo } ou null se não achar.
+ * Extrai candidatos a marcadores fiduciais a partir de uma imagem binarizada (thresh),
+ * usando RETR_LIST para não perder os marcadores mesmo quando há moldura escura externa (ex.: tela/mesa).
  */
-function detectFiducialQuad(rgbaMat, maxSide = 1400) {
-  const hOrig = rgbaMat.rows;
-  const wOrig = rgbaMat.cols;
-  const scale = Math.min(1.0, maxSide / Math.max(hOrig, wOrig));
-
-  const small = new cv.Mat();
-  const gray = new cv.Mat();
-  const blur = new cv.Mat();
-  const thresh = new cv.Mat();
+function findBestQuadInBinary(gray, thresh, scale) {
   const contours = new cv.MatVector();
   const hierarchy = new cv.Mat();
 
   try {
-    cv.resize(
-      rgbaMat,
-      small,
-      new cv.Size(Math.round(wOrig * scale), Math.round(hOrig * scale)),
-      0, 0,
-      cv.INTER_AREA
-    );
-    cv.cvtColor(small, gray, cv.COLOR_RGBA2GRAY);
-    cv.GaussianBlur(gray, blur, new cv.Size(5, 5), 0);
-
-    let block = Math.floor(Math.min(gray.rows, gray.cols) * 0.045) | 1;
-    block = Math.max(21, Math.min(block, 81));
-    cv.adaptiveThreshold(
-      blur, thresh, 255, cv.ADAPTIVE_THRESH_GAUSSIAN_C, cv.THRESH_BINARY_INV, block, 10
-    );
-
-    cv.findContours(thresh, contours, hierarchy, cv.RETR_EXTERNAL, cv.CHAIN_APPROX_SIMPLE);
+    cv.findContours(thresh, contours, hierarchy, cv.RETR_LIST, cv.CHAIN_APPROX_SIMPLE);
     const imgArea = gray.rows * gray.cols;
-    const margin = Math.max(4, Math.round(Math.min(gray.rows, gray.cols) * 0.012));
-    const candidates = [];
+    const margin = Math.max(4, Math.round(Math.min(gray.rows, gray.cols) * 0.01));
+    const rawCandidates = [];
 
     for (let i = 0; i < contours.size(); i++) {
       const cnt = contours.get(i);
       try {
         const area = cv.contourArea(cnt);
-        if (area < imgArea * 0.00008 || area > imgArea * 0.025) continue;
+        if (area < imgArea * 0.00007 || area > imgArea * 0.03) continue;
 
         const rect = cv.minAreaRect(cnt);
         const rw = rect.size.width;
         const rh = rect.size.height;
         if (rw < 5 || rh < 5) continue;
 
-        // Ignora contornos que encostam na borda externa da imagem (ex.: moldura cortada)
         const cx = rect.center.x;
         const cy = rect.center.y;
-        if (
-          cx < margin ||
-          cy < margin ||
-          cx > gray.cols - margin ||
-          cy > gray.rows - margin
-        ) {
+        if (cx < margin || cy < margin || cx > gray.cols - margin || cy > gray.rows - margin) {
           continue;
         }
 
         const aspect = Math.min(rw, rh) / Math.max(rw, rh);
         const extent = area / (rw * rh);
-        if (aspect < 0.65 || extent < 0.65) continue;
+        if (aspect < 0.55 || extent < 0.58) continue;
 
         const boxPts = cv.RotatedRect.points(rect);
         const cScore = concentricScore(gray, boxPts);
 
-        candidates.push({
+        rawCandidates.push({
           center: { x: cx, y: cy },
           area,
+          side: 0.5 * (rw + rh),
           concentric: cScore,
         });
       } finally {
@@ -467,10 +438,23 @@ function detectFiducialQuad(rgbaMat, maxSide = 1400) {
       }
     }
 
+    // Deduplica contornos concêntricos (mantém o maior contorno por posição, preservando o maior cScore)
+    rawCandidates.sort((a, b) => b.area - a.area);
+    const candidates = [];
+    for (const cand of rawCandidates) {
+      const dup = candidates.find(
+        (existing) => dist(existing.center, cand.center) < Math.max(8, existing.side * 0.55)
+      );
+      if (dup) {
+        if (cand.concentric > dup.concentric) dup.concentric = cand.concentric;
+      } else {
+        candidates.push(cand);
+      }
+    }
+
     if (candidates.length < 4) return null;
 
-    candidates.sort((a, b) => b.area - a.area);
-    const pool = candidates.slice(0, 24);
+    const pool = candidates.slice(0, 26);
     const expectedRatio = OMR_WIDTH_MM / OMR_HEIGHT_MM; // ~0.674
 
     let bestQuad = null;
@@ -485,21 +469,21 @@ function detectFiducialQuad(rgbaMat, maxSide = 1400) {
             const areas = combo.map((x) => x.area);
             const maxA = Math.max(...areas);
             const minA = Math.min(...areas);
-            if (maxA / minA > 3.5) continue;
+            if (maxA / minA > 3.8) continue;
 
-            const orderedCombo = orderPointsCW(combo.map((x) => ({ x: x.center.x, y: x.center.y, _raw: x }))).map(
-              (p) => p._raw
-            );
+            const orderedCombo = orderPointsCW(
+              combo.map((x) => ({ x: x.center.x, y: x.center.y, _raw: x }))
+            ).map((p) => p._raw);
             const pts = orderedCombo.map((x) => x.center);
 
             if (!isConvexQuad(pts)) continue;
 
             const qArea = quadArea(pts);
-            if (qArea < imgArea * 0.12) continue;
+            if (qArea < imgArea * 0.10) continue;
 
             const meanFArea = areas.reduce((s, x) => s + x, 0) / 4;
             const areaRatio = qArea / meanFArea;
-            if (areaRatio < 140 || areaRatio > 1400) continue;
+            if (areaRatio < 130 || areaRatio > 1500) continue;
 
             const edges = [
               dist(pts[0], pts[1]),
@@ -507,22 +491,22 @@ function detectFiducialQuad(rgbaMat, maxSide = 1400) {
               dist(pts[2], pts[3]),
               dist(pts[3], pts[0]),
             ];
-            if (Math.min(...edges) < 40) continue;
+            if (Math.min(...edges) < 38) continue;
 
             const r02 = edges[0] / edges[2];
             const r13 = edges[1] / edges[3];
-            if (r02 < 0.50 || r02 > 2.0 || r13 < 0.50 || r13 > 2.0) continue;
+            if (r02 < 0.48 || r02 > 2.1 || r13 < 0.48 || r13 > 2.1) continue;
 
             const pairA = 0.5 * (edges[0] + edges[2]);
             const pairB = 0.5 * (edges[1] + edges[3]);
             const shortSide = Math.min(pairA, pairB);
             const longSide = Math.max(pairA, pairB);
             const hwRatio = shortSide / longSide;
-            if (hwRatio < 0.48 || hwRatio > 0.86) continue;
+            if (hwRatio < 0.45 || hwRatio > 0.88) continue;
 
             const ratioFit = Math.max(0.25, 1.0 - Math.abs(hwRatio - expectedRatio));
             const concSorted = orderedCombo.map((x) => x.concentric).sort((u, v) => v - u);
-            const concBonus = concSorted[0] > 30 && concSorted[0] - concSorted[1] > 15 ? 1.3 : 1.0;
+            const concBonus = concSorted[0] > 28 && concSorted[0] - concSorted[1] > 14 ? 1.35 : 1.0;
             const metric = qArea * ratioFit * concBonus;
 
             if (metric > bestMetric) {
@@ -530,6 +514,7 @@ function detectFiducialQuad(rgbaMat, maxSide = 1400) {
               bestQuad = {
                 ptsOrig: pts.map((p) => ({ x: p.x / scale, y: p.y / scale })),
                 orderedCombo,
+                avgSideOrig: orderedCombo.reduce((s, x) => s + x.side, 0) / 4 / scale,
               };
             }
           }
@@ -539,17 +524,121 @@ function detectFiducialQuad(rgbaMat, maxSide = 1400) {
 
     return bestQuad;
   } finally {
-    small.delete();
-    gray.delete();
-    blur.delete();
-    thresh.delete();
     contours.delete();
     hierarchy.delete();
   }
 }
 
+/**
+ * Detecta os 4 marcadores fiduciais com 3 estratégias em cascata (iluminação normal,
+ * moiré/reflexo de tela com fechamento morfológico e Otsu global).
+ */
+function detectFiducialQuad(rgbaMat, maxSide = 1400, allowMultiPass = true) {
+  const hOrig = rgbaMat.rows;
+  const wOrig = rgbaMat.cols;
+  const scale = Math.min(1.0, maxSide / Math.max(hOrig, wOrig));
+
+  const small = new cv.Mat();
+  const gray = new cv.Mat();
+  const blur = new cv.Mat();
+  const thresh = new cv.Mat();
+
+  try {
+    cv.resize(
+      rgbaMat,
+      small,
+      new cv.Size(Math.round(wOrig * scale), Math.round(hOrig * scale)),
+      0, 0,
+      cv.INTER_AREA
+    );
+    cv.cvtColor(small, gray, cv.COLOR_RGBA2GRAY);
+    cv.GaussianBlur(gray, blur, new cv.Size(5, 5), 0);
+
+    let block = Math.floor(Math.min(gray.rows, gray.cols) * 0.045) | 1;
+    block = Math.max(21, Math.min(block, 81));
+
+    // Passo 1: limiarização adaptativa padrão
+    cv.adaptiveThreshold(
+      blur, thresh, 255, cv.ADAPTIVE_THRESH_GAUSSIAN_C, cv.THRESH_BINARY_INV, block, 10
+    );
+    let quad = findBestQuadInBinary(gray, thresh, scale);
+    if (quad || !allowMultiPass) return quad;
+
+    // Passo 2: limiar mais sensível + fechamento 3x3 (ótimo para moiré de tela ou reflexo)
+    cv.adaptiveThreshold(
+      blur, thresh, 255, cv.ADAPTIVE_THRESH_GAUSSIAN_C, cv.THRESH_BINARY_INV, block, 6
+    );
+    const k3 = cv.getStructuringElement(cv.MORPH_RECT, new cv.Size(3, 3));
+    cv.morphologyEx(thresh, thresh, cv.MORPH_CLOSE, k3);
+    k3.delete();
+    quad = findBestQuadInBinary(gray, thresh, scale);
+    if (quad) return quad;
+
+    // Passo 3: Otsu global (ótimo para fotos/scans de alto contraste ou tela muito brilhante)
+    cv.threshold(blur, thresh, 0, 255, cv.THRESH_BINARY_INV | cv.THRESH_OTSU);
+    return findBestQuadInBinary(gray, thresh, scale);
+  } finally {
+    small.delete();
+    gray.delete();
+    blur.delete();
+    thresh.delete();
+  }
+}
+
+/**
+ * Refina o centro de cada marcador fiducial em resolução total (sub-pixel via centróide local),
+ * eliminando desvios de 1-2 mm causados pelo downscaling ou inclinação da câmera.
+ */
+function refineFiducialCenter(grayFull, approxPt, approxSidePx) {
+  const halfWin = Math.max(14, Math.round(approxSidePx * 0.85));
+  const x1 = Math.max(0, Math.round(approxPt.x - halfWin));
+  const y1 = Math.max(0, Math.round(approxPt.y - halfWin));
+  const x2 = Math.min(grayFull.cols, Math.round(approxPt.x + halfWin));
+  const y2 = Math.min(grayFull.rows, Math.round(approxPt.y + halfWin));
+  const rw = x2 - x1;
+  const rh = y2 - y1;
+  if (rw < 10 || rh < 10) return approxPt;
+
+  const roi = grayFull.roi(new cv.Rect(x1, y1, rw, rh));
+  const bin = new cv.Mat();
+  const labels = new cv.Mat();
+  const stats = new cv.Mat();
+  const centroids = new cv.Mat();
+
+  try {
+    cv.threshold(roi, bin, 0, 255, cv.THRESH_BINARY_INV | cv.THRESH_OTSU);
+    const nLabels = cv.connectedComponentsWithStats(bin, labels, stats, centroids, 8, cv.CV_32S);
+    const targetX = approxPt.x - x1;
+    const targetY = approxPt.y - y1;
+    const expectedArea = approxSidePx * approxSidePx;
+
+    let bestDist = Infinity;
+    let bestPt = null;
+
+    for (let lbl = 1; lbl < nLabels; lbl++) {
+      const area = stats.intAt(lbl, cv.CC_STAT_AREA);
+      if (area < expectedArea * 0.25 || area > expectedArea * 2.2) continue;
+      const cx = centroids.doubleAt(lbl, 0);
+      const cy = centroids.doubleAt(lbl, 1);
+      const d = Math.hypot(cx - targetX, cy - targetY);
+      if (d < halfWin * 0.45 && d < bestDist) {
+        bestDist = d;
+        bestPt = { x: x1 + cx, y: y1 + cy };
+      }
+    }
+
+    return bestPt || approxPt;
+  } finally {
+    roi.delete();
+    bin.delete();
+    labels.delete();
+    stats.delete();
+    centroids.delete();
+  }
+}
+
 function findFiducialsAndWarp(rgbaMat) {
-  const quad = detectFiducialQuad(rgbaMat, 1600);
+  const quad = detectFiducialQuad(rgbaMat, 1600, true);
   if (!quad) {
     throw new Error(
       "Não foi possível alinhar os 4 marcadores de canto. " +
@@ -557,7 +646,16 @@ function findFiducialsAndWarp(rgbaMat) {
     );
   }
 
-  const { ptsOrig, orderedCombo } = quad;
+  const { orderedCombo, avgSideOrig } = quad;
+  const grayFull = new cv.Mat();
+  let ptsOrig = quad.ptsOrig;
+  try {
+    cv.cvtColor(rgbaMat, grayFull, cv.COLOR_RGBA2GRAY);
+    const sideEst = avgSideOrig || Math.max(18, Math.min(rgbaMat.cols, rgbaMat.rows) * 0.045);
+    ptsOrig = quad.ptsOrig.map((p) => refineFiducialCenter(grayFull, p, sideEst));
+  } finally {
+    grayFull.delete();
+  }
   const d0 = dist(ptsOrig[0], ptsOrig[1]);
   const d1 = dist(ptsOrig[1], ptsOrig[2]);
   const d2 = dist(ptsOrig[2], ptsOrig[3]);
@@ -1488,9 +1586,18 @@ async function startLiveCamera() {
 
   stopLiveCamera();
   liveStream = await navigator.mediaDevices.getUserMedia({
-    video: { facingMode: { ideal: "environment" }, width: { ideal: 1280 }, height: { ideal: 720 } },
+    video: { facingMode: { ideal: "environment" }, width: { ideal: 1920 }, height: { ideal: 1080 } },
     audio: false,
   });
+
+  // Ativa autofoco contínuo quando suportado pela câmera do celular
+  try {
+    const track = liveStream.getVideoTracks()[0];
+    const caps = track && typeof track.getCapabilities === "function" ? track.getCapabilities() : null;
+    if (caps && Array.isArray(caps.focusMode) && caps.focusMode.includes("continuous")) {
+      await track.applyConstraints({ advanced: [{ focusMode: "continuous" }] });
+    }
+  } catch {}
 
   videoEl.srcObject = liveStream;
   liveWrap.classList.remove("hidden");
@@ -1502,6 +1609,8 @@ async function startLiveCamera() {
   lastLiveQuad = null;
 
   let lastDetectTime = 0;
+  let missedFrames = 0;
+  let stableFrames = 0;
 
   const tick = (now) => {
     if (!liveRunning) return;
@@ -1509,9 +1618,9 @@ async function startLiveCamera() {
     const vw = videoEl.videoWidth || 0;
     const vh = videoEl.videoHeight || 0;
 
-    if (vw > 0 && vh > 0 && now - lastDetectTime > 140) {
+    if (vw > 0 && vh > 0 && now - lastDetectTime > 120) {
       lastDetectTime = now;
-      const targetW = Math.min(640, vw);
+      const targetW = Math.min(720, vw);
       const targetH = Math.round((vh * targetW) / vw);
       workCanvas.width = targetW;
       workCanvas.height = targetH;
@@ -1520,20 +1629,50 @@ async function startLiveCamera() {
       let frameMat = null;
       try {
         frameMat = cv.imread(workCanvas);
-        const found = detectFiducialQuad(frameMat, 640);
+        const found = detectFiducialQuad(frameMat, 720, true);
         if (found) {
           const sx = vw / targetW;
           const sy = vh / targetH;
-          lastLiveQuad = found.ptsOrig.map((p) => ({ x: p.x * sx, y: p.y * sy }));
-          badgeEl.textContent = "4 marcadores alinhados — pronto para capturar";
+          const newQuad = found.ptsOrig.map((p) => ({ x: p.x * sx, y: p.y * sy }));
+          missedFrames = 0;
+
+          if (lastLiveQuad && lastLiveQuad.length === 4) {
+            const maxJump = Math.max(...newQuad.map((p, i) => dist(p, lastLiveQuad[i])));
+            if (maxJump < Math.max(vw, vh) * 0.04) {
+              // Suavização exponencial para evitar trepidação visual na prévia ao vivo
+              lastLiveQuad = newQuad.map((p, i) => ({
+                x: 0.45 * p.x + 0.55 * lastLiveQuad[i].x,
+                y: 0.45 * p.y + 0.55 * lastLiveQuad[i].y,
+              }));
+              stableFrames++;
+            } else {
+              lastLiveQuad = newQuad;
+              stableFrames = 1;
+            }
+          } else {
+            lastLiveQuad = newQuad;
+            stableFrames = 1;
+          }
+
+          if (stableFrames >= 3) {
+            badgeEl.textContent = "4 marcadores travados — pronto para capturar!";
+          } else {
+            badgeEl.textContent = "Alinhando 4 marcadores — mantenha firme...";
+          }
           badgeEl.className = "live-badge ok";
         } else {
-          lastLiveQuad = null;
-          badgeEl.textContent = "Procurando os 4 quadros de alinhamento...";
-          badgeEl.className = "live-badge warn";
+          missedFrames++;
+          stableFrames = 0;
+          // Histerese de 3 frames para não piscar ao fotografar tela ou mover levemente a mão
+          if (missedFrames > 3) {
+            lastLiveQuad = null;
+            badgeEl.textContent = "Procurando os 4 quadros de alinhamento...";
+            badgeEl.className = "live-badge warn";
+          }
         }
       } catch {
-        lastLiveQuad = null;
+        missedFrames++;
+        if (missedFrames > 3) lastLiveQuad = null;
       } finally {
         if (frameMat) frameMat.delete();
       }
