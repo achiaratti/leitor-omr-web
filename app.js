@@ -10,11 +10,13 @@ const OMR_WIDTH_MM = 180.0;
 const OMR_HEIGHT_MM = 267.0;
 const BUBBLE_RADIUS_MM = 2.4;
 const MATRICULA_DIGITS_DEFAULT = 11;
+const NOME_CHARS_DEFAULT = 24;
 const LETTERS = "ABCDEFGHIJ";
 
-// Limiares para reconhecimento manuscrito de dígitos (CNN MNIST)
+// Limiares para reconhecimento manuscrito (CNNs MNIST / EMNIST)
 const DIGIT_CONF_OK = 0.72;
 const DIGIT_MARGIN_OK = 0.30;
+const LETTER_CONF_OK = 0.55;
 
 const PX_PER_MM = 5;
 const WARP_W = Math.round(OMR_WIDTH_MM * PX_PER_MM);   // 900 px
@@ -178,8 +180,8 @@ async function decodeQrToken(token, secret, examId, variantCode) {
 
 function fallbackMatriculaLayout(numDigits = MATRICULA_DIGITS_DEFAULT) {
   const startX = 43.0;
-  const topY = 57.0;
-  const boxH = 10.0;
+  const topY = 45.0;
+  const boxH = 9.5;
   const gapX = numDigits <= 11 ? 1.1 : 0.9;
   const maxTotalW = 99.0;
   const boxW = numDigits <= 11 ? 8.0 : Number(((maxTotalW - (numDigits - 1) * gapX) / numDigits).toFixed(3));
@@ -215,7 +217,51 @@ function fallbackMatriculaLayout(numDigits = MATRICULA_DIGITS_DEFAULT) {
   };
 }
 
-function fallbackBubbleLayout(numQuestions, maxChoices = 5, matriculaDigits = MATRICULA_DIGITS_DEFAULT) {
+function fallbackNomeLayout(numChars = NOME_CHARS_DEFAULT) {
+  const startX = 24.0;
+  const topY = 61.5;
+  const boxH = 8.0;
+  const gapX = numChars <= 24 ? 0.7 : 0.55;
+  const maxTotalW = 160.5;
+  const boxW = numChars <= 24 ? 6.0 : Number(((maxTotalW - (numChars - 1) * gapX) / numChars).toFixed(3));
+
+  const boxes = [];
+  for (let idx = 0; idx < numChars; idx++) {
+    const x1 = startX + idx * (boxW + gapX);
+    const y1 = topY;
+    const x2 = x1 + boxW;
+    const y2 = y1 + boxH;
+    boxes.push({
+      index: idx,
+      x_mm: x1,
+      y_mm: y1,
+      w_mm: boxW,
+      h_mm: boxH,
+      u1: (x1 - OMR_ORIGIN_X) / OMR_WIDTH_MM,
+      v1: (y1 - OMR_ORIGIN_Y) / OMR_HEIGHT_MM,
+      u2: (x2 - OMR_ORIGIN_X) / OMR_WIDTH_MM,
+      v2: (y2 - OMR_ORIGIN_Y) / OMR_HEIGHT_MM,
+    });
+  }
+
+  return {
+    mode: "handwritten_boxes",
+    num_chars: numChars,
+    start_x_mm: startX,
+    top_y_mm: topY,
+    box_w_mm: boxW,
+    box_h_mm: boxH,
+    gap_x_mm: gapX,
+    boxes,
+  };
+}
+
+function fallbackBubbleLayout(
+  numQuestions,
+  maxChoices = 5,
+  matriculaDigits = MATRICULA_DIGITS_DEFAULT,
+  nomeChars = NOME_CHARS_DEFAULT
+) {
   let cols, colXs, dx, dy;
   if (numQuestions <= 20) {
     cols = 1; colXs = [62.0]; dx = 11.0; dy = 9.0;
@@ -226,8 +272,8 @@ function fallbackBubbleLayout(numQuestions, maxChoices = 5, matriculaDigits = MA
   }
 
   const rowsPerCol = Math.ceil(numQuestions / cols);
-  // Alinhado exatamente ao grid_top_y = 93.0 mm do gerador_variantes.py
-  const gridTopY = 93.0;
+  // Alinhado exatamente ao grid_top_y = 92.0 mm do gerador_variantes.py
+  const gridTopY = 92.0;
   const numToFirstDx = 12.0;
   const bubbles = {};
 
@@ -252,6 +298,7 @@ function fallbackBubbleLayout(numQuestions, maxChoices = 5, matriculaDigits = MA
     bubble_radius_v: BUBBLE_RADIUS_MM / OMR_HEIGHT_MM,
     bubbles,
     matricula: fallbackMatriculaLayout(matriculaDigits),
+    nome: fallbackNomeLayout(nomeChars),
   };
 }
 
@@ -996,6 +1043,112 @@ function readHandwrittenMatricula(warped, normGray, matGeom) {
   return { value, status: overallStatus, digits, alerts, cropDataUrl };
 }
 
+/**
+ * Lê os quadriculados manuscritos do Nome usando a CNN offline A-Z (window.LetterRecognizer).
+ * Quadros em branco viram espaços entre palavras; espaços consecutivos são compactados e removidos nas pontas.
+ */
+function readHandwrittenName(warped, normGray, nameGeom) {
+  if (!nameGeom || !Array.isArray(nameGeom.boxes) || nameGeom.boxes.length === 0) {
+    return { value: "", status: "SEM_GRADE", chars: [], alerts: [], cropDataUrl: null };
+  }
+
+  // Captura recorte limpo da faixa completa do nome ANTES de desenhar sobreposições
+  let cropDataUrl = null;
+  try {
+    const firstB = nameGeom.boxes[0];
+    const lastB = nameGeom.boxes[nameGeom.boxes.length - 1];
+    const padPx = 8;
+    const sx1 = Math.max(0, Math.round(Number(firstB.u1) * (WARP_W - 1)) - padPx);
+    const sy1 = Math.max(0, Math.round(Number(firstB.v1) * (WARP_H - 1)) - padPx);
+    const sx2 = Math.min(WARP_W, Math.round(Number(lastB.u2) * (WARP_W - 1)) + padPx);
+    const sy2 = Math.min(WARP_H, Math.round(Number(lastB.v2) * (WARP_H - 1)) + padPx);
+    const stripRoi = warped.roi(new cv.Rect(sx1, sy1, sx2 - sx1, sy2 - sy1));
+    const tmpCanvas = document.createElement("canvas");
+    cv.imshow(tmpCanvas, stripRoi);
+    cropDataUrl = tmpCanvas.toDataURL("image/png");
+    stripRoi.delete();
+  } catch {}
+
+  const hasModel =
+    typeof window.LetterRecognizer !== "undefined" &&
+    typeof window.LetterRecognizer.predictLetter === "function";
+
+  const chars = [];
+  let nonBlankCount = 0;
+  let lowConfCount = 0;
+
+  for (let i = 0; i < nameGeom.boxes.length; i++) {
+    const b = nameGeom.boxes[i];
+    const x1 = Math.round(Number(b.u1) * (WARP_W - 1));
+    const y1 = Math.round(Number(b.v1) * (WARP_H - 1));
+    const x2 = Math.round(Number(b.u2) * (WARP_W - 1));
+    const y2 = Math.round(Number(b.v2) * (WARP_H - 1));
+
+    const prep = preprocessHandwrittenDigitBox(normGray, WARP_W, WARP_H, x1, y1, x2, y2);
+
+    if (prep.isBlank) {
+      cv.rectangle(warped, new cv.Point(x1, y1), new cv.Point(x2, y2), new cv.Scalar(6, 182, 212, 160), 1);
+      chars.push({ col: i + 1, detected: " ", confidence: 1, status: "ESPACO" });
+      continue;
+    }
+
+    nonBlankCount++;
+    if (!hasModel) {
+      lowConfCount++;
+      cv.rectangle(warped, new cv.Point(x1, y1), new cv.Point(x2, y2), new cv.Scalar(245, 158, 11, 255), 2);
+      chars.push({ col: i + 1, detected: "?", confidence: 0, status: "SEM_MODELO" });
+      continue;
+    }
+
+    const pred = window.LetterRecognizer.predictLetter(prep.pixels28);
+    const isOk = pred.confidence >= LETTER_CONF_OK;
+
+    if (isOk) {
+      cv.rectangle(warped, new cv.Point(x1, y1), new cv.Point(x2, y2), new cv.Scalar(22, 163, 74, 255), 2);
+      cv.putText(
+        warped,
+        pred.letter,
+        new cv.Point(x1 + 6, Math.min(WARP_H - 4, y2 + 13)),
+        cv.FONT_HERSHEY_SIMPLEX,
+        0.45,
+        new cv.Scalar(22, 163, 74, 255),
+        1
+      );
+      chars.push({ col: i + 1, detected: pred.letter, confidence: pred.confidence, status: "OK" });
+    } else {
+      lowConfCount++;
+      cv.rectangle(warped, new cv.Point(x1, y1), new cv.Point(x2, y2), new cv.Scalar(245, 158, 11, 255), 2);
+      cv.putText(
+        warped,
+        pred.letter,
+        new cv.Point(x1 + 6, Math.min(WARP_H - 4, y2 + 13)),
+        cv.FONT_HERSHEY_SIMPLEX,
+        0.45,
+        new cv.Scalar(217, 119, 6, 255),
+        1
+      );
+      chars.push({ col: i + 1, detected: pred.letter, confidence: pred.confidence, status: "DUVIDA" });
+    }
+  }
+
+  if (nonBlankCount === 0) {
+    return { value: "", status: "BRANCO", chars, alerts: [], cropDataUrl };
+  }
+
+  // Converte quadros vazios em espaço simples e limpa espaços nas extremidades
+  const rawStr = chars.map((c) => c.detected).join("");
+  const value = rawStr.replace(/\s+/g, " ").trim();
+  const alerts = lowConfCount > 0 ? [`Nome: conferir ${lowConfCount} letra(s) com baixa confiança`] : [];
+
+  return {
+    value,
+    status: lowConfCount === 0 ? "OK" : "REVISAR",
+    chars,
+    alerts,
+    cropDataUrl,
+  };
+}
+
 function resolveGradingScale(qrWeights, qrExamValue, loadedMeta, overrideValue) {
   let weights = [...qrWeights];
   let metaValue = null;
@@ -1086,12 +1239,18 @@ async function processCanvasSource(sourceCanvas, fileName) {
     const rPx = rBubbleU * (WARP_W - 1);
     const normGray = preprocessForOMR(warped);
 
-    // Leitura manuscrita (CNN) dos quadriculados da matrícula (11 dígitos)
+    // Leitura manuscrita (CNN) dos quadriculados da matrícula (11 dígitos) e do nome (24 letras)
     const matGeom =
       geom.matricula && Array.isArray(geom.matricula.boxes)
         ? geom.matricula
         : fallbackMatriculaLayout(MATRICULA_DIGITS_DEFAULT);
     const matriculaResult = readHandwrittenMatricula(warped, normGray, matGeom);
+
+    const nomeGeom =
+      geom.nome && Array.isArray(geom.nome.boxes)
+        ? geom.nome
+        : fallbackNomeLayout(NOME_CHARS_DEFAULT);
+    const nomeResult = readHandwrittenName(warped, normGray, nomeGeom);
 
     // Círculos cianos de conferência do alinhamento em todas as bolhas esperadas
     const radDraw = Math.round(rPx) + 3;
@@ -1106,7 +1265,7 @@ async function processCanvasSource(sourceCanvas, fileName) {
     }
 
     const readings = [];
-    const alerts = [...matriculaResult.alerts];
+    const alerts = [...matriculaResult.alerts, ...nomeResult.alerts];
     let correctCount = 0;
     let finalGrade = 0;
 
@@ -1207,7 +1366,10 @@ async function processCanvasSource(sourceCanvas, fileName) {
       matriculaStatus: matriculaResult.status,
       matriculaDigits: matriculaResult.digits,
       matriculaCropUrl: matriculaResult.cropDataUrl,
-      student: "",
+      student: nomeResult.value,
+      nomeStatus: nomeResult.status,
+      nomeChars: nomeResult.chars,
+      nomeCropUrl: nomeResult.cropDataUrl,
       examId,
       variant: variantCode,
       copyCode,
@@ -1476,7 +1638,9 @@ function parseSummaryTxt(text) {
 }
 
 function persistResults() {
-  const slim = savedResults.map(({ readings, matriculaDigits, matriculaCropUrl, ...rest }) => rest);
+  const slim = savedResults.map(
+    ({ readings, matriculaDigits, matriculaCropUrl, nomeChars, nomeCropUrl, ...rest }) => rest
+  );
   localStorage.setItem(STORAGE_RESULTS_KEY, JSON.stringify(slim));
 }
 
@@ -1533,6 +1697,50 @@ function renderLastResult(res) {
     }
   } else if (matPreviewWrap) {
     matPreviewWrap.classList.add("hidden");
+  }
+
+  // Renderiza o recorte manuscrito do Nome e chips de confiança por letra
+  const nomePreviewWrap = document.getElementById("nomePreviewWrap");
+  const nomeCropCanvas = document.getElementById("nomeCropCanvas");
+  const nomeChipsEl = document.getElementById("nomeLetterChips");
+  if (nomePreviewWrap && nomeCropCanvas && res.nomeCropUrl) {
+    nomePreviewWrap.classList.remove("hidden");
+    const imgN = new Image();
+    imgN.onload = () => {
+      nomeCropCanvas.width = imgN.naturalWidth;
+      nomeCropCanvas.height = imgN.naturalHeight;
+      const ctx = nomeCropCanvas.getContext("2d");
+      ctx.drawImage(imgN, 0, 0);
+    };
+    imgN.src = res.nomeCropUrl;
+
+    if (nomeChipsEl && Array.isArray(res.nomeChars)) {
+      // Exibe até o último caractere não vazio (para não poluir com espaços finais)
+      let lastNonBlank = -1;
+      for (let i = res.nomeChars.length - 1; i >= 0; i--) {
+        if (res.nomeChars[i].status !== "ESPACO") {
+          lastNonBlank = i;
+          break;
+        }
+      }
+      if (lastNonBlank < 0) {
+        nomeChipsEl.innerHTML = `<span class="digit-chip blank">Nome em branco</span>`;
+      } else {
+        nomeChipsEl.innerHTML = res.nomeChars
+          .slice(0, lastNonBlank + 1)
+          .map((c) => {
+            if (c.status === "ESPACO") {
+              return `<span class="digit-chip blank">␣</span>`;
+            }
+            const cls = c.status === "OK" ? "digit-chip" : "digit-chip warn";
+            const pct = Math.round((c.confidence || 0) * 100);
+            return `<span class="${cls}">${c.detected} (${pct}%)</span>`;
+          })
+          .join("");
+      }
+    }
+  } else if (nomePreviewWrap) {
+    nomePreviewWrap.classList.add("hidden");
   }
 
   const alertsBox = document.getElementById("alertsBox");
@@ -1782,7 +1990,7 @@ document.addEventListener("DOMContentLoaded", async () => {
 
   try {
     await waitForOpenCV();
-    document.getElementById("cvStatus").textContent = "Pronto (OpenCV + jsQR + IA Dígitos)";
+    document.getElementById("cvStatus").textContent = "Pronto (OpenCV + jsQR + IA OMR)";
     document.getElementById("btnCamera").disabled = false;
     document.getElementById("btnGallery").disabled = false;
     if (btnLiveCam) btnLiveCam.disabled = false;

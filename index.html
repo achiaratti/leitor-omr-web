@@ -156,7 +156,7 @@
       font-size: 0.78rem;
       margin-bottom: 6px;
     }
-    #matriculaCropCanvas {
+    #matriculaCropCanvas, #nomeCropCanvas {
       max-width: 100%;
       height: auto;
       display: block;
@@ -245,9 +245,15 @@
         <div id="matriculaDigitChips" class="digit-chips"></div>
       </div>
 
+      <div id="nomePreviewWrap" class="matricula-preview-box hidden">
+        <small>Recorte manuscrito do Nome (quadros vazios viram espaços — confira abaixo):</small>
+        <canvas id="nomeCropCanvas"></canvas>
+        <div id="nomeLetterChips" class="digit-chips"></div>
+      </div>
+
       <div class="student-row">
         <input id="matriculaInput" type="text" placeholder="Matrícula reconhecida (11 dígitos)..." />
-        <input id="studentInput" type="text" placeholder="Nome do aluno (opcional)..." />
+        <input id="studentInput" type="text" placeholder="Nome reconhecido (editável)..." />
         <button id="btnSaveStudent" class="btn btn-secondary" type="button">Salvar Identificação</button>
       </div>
 
@@ -303,6 +309,7 @@
   <script src="https://cdn.jsdelivr.net/npm/jsqr@1.4.0/dist/jsQR.min.js"></script>
   <script async src="https://docs.opencv.org/4.10.0/opencv.js"></script>
   <script src="digit-model.js"></script>
+  <script src="letter-model.js"></script>
   <script src="app.js"></script>
 </body>
 </html>
