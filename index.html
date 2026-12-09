@@ -143,6 +143,44 @@
     .tag-warn { background: #fef3c7; color: var(--warn); }
     .student-row { display: flex; gap: 8px; margin-bottom: 12px; flex-wrap: wrap; }
     .student-row input { flex: 1; min-width: 180px; }
+    .matricula-preview-box {
+      background: #f9fafb;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px 10px;
+      margin-bottom: 10px;
+    }
+    .matricula-preview-box small {
+      display: block;
+      color: var(--muted);
+      font-size: 0.78rem;
+      margin-bottom: 6px;
+    }
+    #matriculaCropCanvas {
+      max-width: 100%;
+      height: auto;
+      display: block;
+      border-radius: 4px;
+      border: 1px solid var(--border);
+      background: #fff;
+    }
+    .digit-chips {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4px;
+      margin-top: 6px;
+    }
+    .digit-chip {
+      font-family: monospace;
+      font-size: 0.78rem;
+      padding: 2px 6px;
+      border-radius: 6px;
+      background: #dcfce7;
+      color: var(--ok);
+      font-weight: 600;
+    }
+    .digit-chip.warn { background: #fef3c7; color: var(--warn); }
+    .digit-chip.blank { background: #e5e7eb; color: var(--muted); }
   </style>
 </head>
 <body>
@@ -169,7 +207,7 @@
           <input id="choicesInput" type="number" min="2" max="10" value="5" />
         </div>
         <div>
-          <label for="metaInput">exame_meta.json (opcional)</label>
+          <label for="metaInput">gabarito_qrcode.json / meta (opcional)</label>
           <input id="metaInput" type="file" accept=".json,application/json" />
         </div>
       </div>
@@ -209,9 +247,16 @@
       <h2>3. Resultado da Última Leitura</h2>
       <div class="metrics" id="metricsBox"></div>
 
+      <div id="matriculaPreviewWrap" class="matricula-preview-box hidden">
+        <small>Recorte manuscrito da Matrícula (confira e edite abaixo se necessário):</small>
+        <canvas id="matriculaCropCanvas"></canvas>
+        <div id="matriculaDigitChips" class="digit-chips"></div>
+      </div>
+
       <div class="student-row">
-        <input id="studentInput" type="text" placeholder="Identificar aluno ou matrícula (opcional)..." />
-        <button id="btnSaveStudent" class="btn btn-secondary" type="button">Salvar Nome</button>
+        <input id="matriculaInput" type="text" placeholder="Matrícula reconhecida (11 dígitos)..." />
+        <input id="studentInput" type="text" placeholder="Nome do aluno (opcional)..." />
+        <button id="btnSaveStudent" class="btn btn-secondary" type="button">Salvar Identificação</button>
       </div>
 
       <div id="alertsBox" class="alerts-box hidden"></div>
@@ -246,7 +291,8 @@
         <table>
           <thead>
             <tr>
-              <th>Aluno/Matrícula</th>
+              <th>Matrícula</th>
+              <th>Aluno</th>
               <th>Exame</th>
               <th>Var.</th>
               <th>Cópia</th>
@@ -264,6 +310,7 @@
 
   <script src="https://cdn.jsdelivr.net/npm/jsqr@1.4.0/dist/jsQR.min.js"></script>
   <script async src="https://docs.opencv.org/4.10.0/opencv.js"></script>
+  <script src="digit-model.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

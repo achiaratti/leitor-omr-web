@@ -9,7 +9,12 @@ const OMR_ORIGIN_Y = 15.0;
 const OMR_WIDTH_MM = 180.0;
 const OMR_HEIGHT_MM = 267.0;
 const BUBBLE_RADIUS_MM = 2.4;
+const MATRICULA_DIGITS_DEFAULT = 11;
 const LETTERS = "ABCDEFGHIJ";
+
+// Limiares para reconhecimento manuscrito de dígitos (CNN MNIST)
+const DIGIT_CONF_OK = 0.72;
+const DIGIT_MARGIN_OK = 0.30;
 
 const PX_PER_MM = 5;
 const WARP_W = Math.round(OMR_WIDTH_MM * PX_PER_MM);   // 900 px
@@ -171,7 +176,46 @@ async function decodeQrToken(token, secret, examId, variantCode) {
   return { answers, weights, examValue };
 }
 
-function fallbackBubbleLayout(numQuestions, maxChoices = 5) {
+function fallbackMatriculaLayout(numDigits = MATRICULA_DIGITS_DEFAULT) {
+  const startX = 43.0;
+  const topY = 57.0;
+  const boxH = 10.0;
+  const gapX = numDigits <= 11 ? 1.1 : 0.9;
+  const maxTotalW = 99.0;
+  const boxW = numDigits <= 11 ? 8.0 : Number(((maxTotalW - (numDigits - 1) * gapX) / numDigits).toFixed(3));
+
+  const boxes = [];
+  for (let idx = 0; idx < numDigits; idx++) {
+    const x1 = startX + idx * (boxW + gapX);
+    const y1 = topY;
+    const x2 = x1 + boxW;
+    const y2 = y1 + boxH;
+    boxes.push({
+      index: idx,
+      x_mm: x1,
+      y_mm: y1,
+      w_mm: boxW,
+      h_mm: boxH,
+      u1: (x1 - OMR_ORIGIN_X) / OMR_WIDTH_MM,
+      v1: (y1 - OMR_ORIGIN_Y) / OMR_HEIGHT_MM,
+      u2: (x2 - OMR_ORIGIN_X) / OMR_WIDTH_MM,
+      v2: (y2 - OMR_ORIGIN_Y) / OMR_HEIGHT_MM,
+    });
+  }
+
+  return {
+    mode: "handwritten_boxes",
+    num_digits: numDigits,
+    start_x_mm: startX,
+    top_y_mm: topY,
+    box_w_mm: boxW,
+    box_h_mm: boxH,
+    gap_x_mm: gapX,
+    boxes,
+  };
+}
+
+function fallbackBubbleLayout(numQuestions, maxChoices = 5, matriculaDigits = MATRICULA_DIGITS_DEFAULT) {
   let cols, colXs, dx, dy;
   if (numQuestions <= 20) {
     cols = 1; colXs = [62.0]; dx = 11.0; dy = 9.0;
@@ -182,8 +226,8 @@ function fallbackBubbleLayout(numQuestions, maxChoices = 5) {
   }
 
   const rowsPerCol = Math.ceil(numQuestions / cols);
-  // Alinhado exatamente ao grid_top_y = 88.0 mm do gerador_variantes.py
-  const gridTopY = 88.0;
+  // Alinhado exatamente ao grid_top_y = 93.0 mm do gerador_variantes.py
+  const gridTopY = 93.0;
   const numToFirstDx = 12.0;
   const bubbles = {};
 
@@ -207,6 +251,7 @@ function fallbackBubbleLayout(numQuestions, maxChoices = 5) {
     bubble_radius_u: BUBBLE_RADIUS_MM / OMR_WIDTH_MM,
     bubble_radius_v: BUBBLE_RADIUS_MM / OMR_HEIGHT_MM,
     bubbles,
+    matricula: fallbackMatriculaLayout(matriculaDigits),
   };
 }
 
@@ -646,6 +691,311 @@ function median(arr) {
   return s.length % 2 === 0 ? 0.5 * (s[mid - 1] + s[mid]) : s[mid];
 }
 
+/**
+ * Pré-processa um quadriculado manuscrito da matrícula para o formato canônico MNIST 28x28:
+ * recorte interno sem borda -> subtração do papel -> limiarização + limpeza de componentes ->
+ * reforço leve de traços finos -> redimensionamento 20x20 mantendo proporção ->
+ * centralização pelo centro de massa em 28x28.
+ */
+function preprocessHandwrittenDigitBox(normGray, w, h, x1, y1, x2, y2) {
+  const bw = x2 - x1;
+  const bh = y2 - y1;
+  const padX = Math.max(3, Math.round(bw * 0.11));
+  const padY = Math.max(3, Math.round(bh * 0.10));
+
+  const rx1 = Math.max(0, x1 + padX);
+  const ry1 = Math.max(0, y1 + padY);
+  const rx2 = Math.min(w, x2 - padX);
+  const ry2 = Math.min(h, y2 - padY);
+  const cw = rx2 - rx1;
+  const ch = ry2 - ry1;
+  if (cw < 8 || ch < 8) return { isBlank: true };
+
+  // Coleta intensidades e calcula fundo mediano do quadro
+  const rawVals = [];
+  for (let y = ry1; y < ry2; y++) {
+    const rowOff = y * w;
+    for (let x = rx1; x < rx2; x++) {
+      rawVals.push(normGray[rowOff + x]);
+    }
+  }
+  const bgMedian = median(rawVals);
+
+  const ink = new Uint8Array(cw * ch);
+  let maxInk = 0;
+  for (let y = 0; y < ch; y++) {
+    const rowOff = (ry1 + y) * w + rx1;
+    for (let x = 0; x < cw; x++) {
+      const diff = Math.max(0, Math.round(bgMedian - normGray[rowOff + x]));
+      ink[y * cw + x] = diff > 255 ? 255 : diff;
+      if (diff > maxInk) maxInk = diff;
+    }
+  }
+
+  // Quadro em branco (sem traço de caneta relevante)
+  if (maxInk < 42) return { isBlank: true };
+
+  const thr = Math.max(34, Math.round(maxInk * 0.34));
+  const binMat = new cv.Mat(ch, cw, cv.CV_8UC1);
+  const labels = new cv.Mat();
+  const stats = new cv.Mat();
+  const centroids = new cv.Mat();
+
+  let cleanMask = null;
+  let fgPatch = null;
+  let resized = null;
+
+  try {
+    let rawFgCount = 0;
+    for (let i = 0; i < ink.length; i++) {
+      const on = ink[i] >= thr ? 255 : 0;
+      binMat.data[i] = on;
+      if (on) rawFgCount++;
+    }
+    if (rawFgCount < 12 || rawFgCount / (cw * ch) < 0.01) {
+      return { isBlank: true };
+    }
+
+    const nLabels = cv.connectedComponentsWithStats(binMat, labels, stats, centroids, 8, cv.CV_32S);
+    const keep = new Uint8Array(nLabels);
+    const minArea = Math.max(5, Math.round(rawFgCount * 0.05));
+    let keptArea = 0;
+    let minX = cw, minY = ch, maxX = -1, maxY = -1;
+
+    for (let lbl = 1; lbl < nLabels; lbl++) {
+      const left = stats.intAt(lbl, cv.CC_STAT_LEFT);
+      const top = stats.intAt(lbl, cv.CC_STAT_TOP);
+      const width = stats.intAt(lbl, cv.CC_STAT_WIDTH);
+      const height = stats.intAt(lbl, cv.CC_STAT_HEIGHT);
+      const area = stats.intAt(lbl, cv.CC_STAT_AREA);
+
+      if (area < minArea) continue;
+
+      // Descarta fragmentos retos da borda impressa que eventualmente invadam a margem
+      const isLeftRightBorder = (left <= 1 || left + width >= cw - 1) && width <= 2 && height > ch * 0.6;
+      const isTopBotBorder = (top <= 1 || top + height >= ch - 1) && height <= 2 && width > cw * 0.6;
+      if (isLeftRightBorder || isTopBotBorder) continue;
+
+      keep[lbl] = 1;
+      keptArea += area;
+      if (left < minX) minX = left;
+      if (top < minY) minY = top;
+      if (left + width - 1 > maxX) maxX = left + width - 1;
+      if (top + height - 1 > maxY) maxY = top + height - 1;
+    }
+
+    if (keptArea < 12 || maxX <= minX || maxY <= minY) {
+      return { isBlank: true };
+    }
+
+    // Máscara dos componentes válidos + leve dilatação para preservar antialiasing das bordas do traço
+    cleanMask = new cv.Mat(ch, cw, cv.CV_8UC1);
+    const lblData = labels.data32S;
+    for (let i = 0; i < ink.length; i++) {
+      cleanMask.data[i] = keep[lblData[i]] ? 255 : 0;
+    }
+
+    const softKernel = cv.getStructuringElement(cv.MORPH_ELLIPSE, new cv.Size(3, 3));
+    const maskDil = new cv.Mat();
+    cv.dilate(cleanMask, maskDil, softKernel);
+    softKernel.delete();
+
+    // Extrai recorte justo do dígito com intensidade suave de tinta
+    const bbx1 = Math.max(0, minX - 1);
+    const bby1 = Math.max(0, minY - 1);
+    const bbx2 = Math.min(cw - 1, maxX + 1);
+    const bby2 = Math.min(ch - 1, maxY + 1);
+    const pw = bbx2 - bbx1 + 1;
+    const ph = bby2 - bby1 + 1;
+
+    fgPatch = new cv.Mat(ph, pw, cv.CV_8UC1);
+    const nonZeroVals = [];
+    for (let y = 0; y < ph; y++) {
+      for (let x = 0; x < pw; x++) {
+        const idx = (bby1 + y) * cw + (bbx1 + x);
+        const v = maskDil.data[idx] ? ink[idx] : 0;
+        fgPatch.data[y * pw + x] = v;
+        if (v > 0) nonZeroVals.push(v);
+      }
+    }
+    maskDil.delete();
+
+    // Se o traço for de caneta esferográfica fina, reforça ligeiramente para se aproximar do padrão MNIST
+    const fillDensity = keptArea / (pw * ph);
+    if (Math.max(pw, ph) >= 18 && fillDensity < 0.24) {
+      const k2 = cv.getStructuringElement(cv.MORPH_ELLIPSE, new cv.Size(2, 2));
+      cv.dilate(fgPatch, fgPatch, k2);
+      k2.delete();
+    }
+
+    // Normaliza escala mantendo razão de aspecto para caber em 20x20
+    const scale = 20.0 / Math.max(pw, ph);
+    const newW = Math.max(1, Math.min(20, Math.round(pw * scale)));
+    const newH = Math.max(1, Math.min(20, Math.round(ph * scale)));
+    resized = new cv.Mat();
+    cv.resize(fgPatch, resized, new cv.Size(newW, newH), 0, 0, scale < 1 ? cv.INTER_AREA : cv.INTER_LINEAR);
+
+    // Normaliza pico de intensidade (percentil 95) para [0..1]
+    const rVals = [];
+    for (let i = 0; i < resized.data.length; i++) {
+      if (resized.data[i] > 5) rVals.push(resized.data[i]);
+    }
+    if (rVals.length === 0) return { isBlank: true };
+    rVals.sort((a, b) => a - b);
+    const normMax = Math.max(30, rVals[Math.min(rVals.length - 1, Math.floor(rVals.length * 0.95))]);
+
+    // Centraliza pelo centro de massa em canvas 28x28 (padrão MNIST)
+    let sumW = 0, sumX = 0, sumY = 0;
+    const normPatch = new Float32Array(newW * newH);
+    for (let y = 0; y < newH; y++) {
+      for (let x = 0; x < newW; x++) {
+        const v = Math.min(1.0, resized.data[y * newW + x] / normMax);
+        const cleanV = v < 0.08 ? 0 : v;
+        normPatch[y * newW + x] = cleanV;
+        sumW += cleanV;
+        sumX += x * cleanV;
+        sumY += y * cleanV;
+      }
+    }
+    if (sumW <= 0) return { isBlank: true };
+
+    const comX = sumX / sumW;
+    const comY = sumY / sumW;
+    let offX = Math.round(13.5 - comX);
+    let offY = Math.round(13.5 - comY);
+    offX = Math.max(1, Math.min(27 - newW, offX));
+    offY = Math.max(1, Math.min(27 - newH, offY));
+
+    const out28 = new Float32Array(28 * 28);
+    for (let y = 0; y < newH; y++) {
+      for (let x = 0; x < newW; x++) {
+        out28[(offY + y) * 28 + (offX + x)] = normPatch[y * newW + x];
+      }
+    }
+
+    return { isBlank: false, pixels28: out28 };
+  } finally {
+    binMat.delete();
+    labels.delete();
+    stats.delete();
+    centroids.delete();
+    if (cleanMask) cleanMask.delete();
+    if (fgPatch) fgPatch.delete();
+    if (resized) resized.delete();
+  }
+}
+
+/**
+ * Lê os quadriculados manuscritos da matrícula usando a CNN offline (window.DigitRecognizer)
+ * e gera um recorte visual (dataURL) da faixa da matrícula para conferência rápida.
+ */
+function readHandwrittenMatricula(warped, normGray, matGeom) {
+  if (!matGeom || !Array.isArray(matGeom.boxes) || matGeom.boxes.length === 0) {
+    return { value: "", status: "SEM_GRADE", digits: [], alerts: [], cropDataUrl: null };
+  }
+
+  // Captura recorte limpo da faixa completa da matrícula ANTES de desenhar sobreposições coloridas
+  let cropDataUrl = null;
+  try {
+    const firstB = matGeom.boxes[0];
+    const lastB = matGeom.boxes[matGeom.boxes.length - 1];
+    const padPx = 10;
+    const sx1 = Math.max(0, Math.round(Number(firstB.u1) * (WARP_W - 1)) - padPx);
+    const sy1 = Math.max(0, Math.round(Number(firstB.v1) * (WARP_H - 1)) - padPx);
+    const sx2 = Math.min(WARP_W, Math.round(Number(lastB.u2) * (WARP_W - 1)) + padPx);
+    const sy2 = Math.min(WARP_H, Math.round(Number(lastB.v2) * (WARP_H - 1)) + padPx);
+    const stripRoi = warped.roi(new cv.Rect(sx1, sy1, sx2 - sx1, sy2 - sy1));
+    const tmpCanvas = document.createElement("canvas");
+    cv.imshow(tmpCanvas, stripRoi);
+    cropDataUrl = tmpCanvas.toDataURL("image/png");
+    stripRoi.delete();
+  } catch {}
+
+  const hasModel = typeof window.DigitRecognizer !== "undefined" && typeof window.DigitRecognizer.predictDigit === "function";
+  const digits = [];
+  const lowConfAlerts = [];
+  let blankCount = 0;
+  let warnCount = 0;
+
+  for (let i = 0; i < matGeom.boxes.length; i++) {
+    const b = matGeom.boxes[i];
+    const x1 = Math.round(Number(b.u1) * (WARP_W - 1));
+    const y1 = Math.round(Number(b.v1) * (WARP_H - 1));
+    const x2 = Math.round(Number(b.u2) * (WARP_W - 1));
+    const y2 = Math.round(Number(b.v2) * (WARP_H - 1));
+
+    const prep = preprocessHandwrittenDigitBox(normGray, WARP_W, WARP_H, x1, y1, x2, y2);
+
+    if (prep.isBlank) {
+      blankCount++;
+      cv.rectangle(warped, new cv.Point(x1, y1), new cv.Point(x2, y2), new cv.Scalar(6, 182, 212, 200), 1);
+      digits.push({ col: i + 1, detected: null, confidence: 0, status: "BRANCO" });
+      continue;
+    }
+
+    if (!hasModel) {
+      warnCount++;
+      cv.rectangle(warped, new cv.Point(x1, y1), new cv.Point(x2, y2), new cv.Scalar(245, 158, 11, 255), 2);
+      digits.push({ col: i + 1, detected: "?", confidence: 0, status: "SEM_MODELO" });
+      continue;
+    }
+
+    const pred = window.DigitRecognizer.predictDigit(prep.pixels28);
+    const isOk = pred.confidence >= DIGIT_CONF_OK && pred.margin >= DIGIT_MARGIN_OK;
+
+    if (isOk) {
+      cv.rectangle(warped, new cv.Point(x1, y1), new cv.Point(x2, y2), new cv.Scalar(22, 163, 74, 255), 2);
+      cv.putText(
+        warped,
+        pred.digit,
+        new cv.Point(x1 + 10, Math.max(14, y1 - 5)),
+        cv.FONT_HERSHEY_SIMPLEX,
+        0.55,
+        new cv.Scalar(22, 163, 74, 255),
+        2
+      );
+      digits.push({ col: i + 1, detected: pred.digit, confidence: pred.confidence, status: "OK" });
+    } else {
+      warnCount++;
+      const pct = Math.round(pred.confidence * 100);
+      lowConfAlerts.push(`Matrícula dígito ${i + 1}: conferir "${pred.digit}" (${pct}%)`);
+      cv.rectangle(warped, new cv.Point(x1, y1), new cv.Point(x2, y2), new cv.Scalar(245, 158, 11, 255), 2);
+      cv.putText(
+        warped,
+        `${pred.digit}?`,
+        new cv.Point(x1 + 5, Math.max(14, y1 - 5)),
+        cv.FONT_HERSHEY_SIMPLEX,
+        0.52,
+        new cv.Scalar(217, 119, 6, 255),
+        2
+      );
+      digits.push({ col: i + 1, detected: pred.digit, confidence: pred.confidence, status: "DUVIDA" });
+    }
+  }
+
+  const totalBoxes = matGeom.boxes.length;
+  if (blankCount === totalBoxes) {
+    return {
+      value: "",
+      status: "BRANCO",
+      digits,
+      alerts: ["Matrícula: em branco"],
+      cropDataUrl,
+    };
+  }
+
+  const alerts = [...lowConfAlerts];
+  if (blankCount > 0) {
+    const blankCols = digits.filter((d) => d.status === "BRANCO").map((d) => d.col);
+    alerts.push(`Matrícula: quadro(s) em branco na(s) posição(ões) ${blankCols.join(", ")}`);
+  }
+
+  const value = digits.map((d) => (d.detected !== null ? d.detected : "_")).join("");
+  const overallStatus = warnCount === 0 && blankCount === 0 ? "OK" : "REVISAR";
+
+  return { value, status: overallStatus, digits, alerts, cropDataUrl };
+}
+
 function resolveGradingScale(qrWeights, qrExamValue, loadedMeta, overrideValue) {
   let weights = [...qrWeights];
   let metaValue = null;
@@ -733,14 +1083,26 @@ async function processCanvasSource(sourceCanvas, fileName) {
       overrideValue
     );
 
+    const metaGeom = metaData ? metaData.omr_geometry || metaData.layout_omr || null : null;
     const geom =
-      metaData && metaData.omr_geometry && Object.keys(metaData.omr_geometry.bubbles || {}).length === numQuestions
-        ? metaData.omr_geometry
+      metaGeom && Object.keys(metaGeom.bubbles || {}).length === numQuestions
+        ? metaGeom
         : fallbackBubbleLayout(numQuestions, defaultChoices);
 
     const bubblesMap = geom.bubbles;
-    const rPx = Number(geom.bubble_radius_u) * (WARP_W - 1);
+    const rBubbleU =
+      geom.bubble_radius_u !== undefined
+        ? Number(geom.bubble_radius_u)
+        : Number(geom.radius_mm || BUBBLE_RADIUS_MM) / OMR_WIDTH_MM;
+    const rPx = rBubbleU * (WARP_W - 1);
     const normGray = preprocessForOMR(warped);
+
+    // Leitura manuscrita (CNN) dos quadriculados da matrícula (11 dígitos)
+    const matGeom =
+      geom.matricula && Array.isArray(geom.matricula.boxes)
+        ? geom.matricula
+        : fallbackMatriculaLayout(MATRICULA_DIGITS_DEFAULT);
+    const matriculaResult = readHandwrittenMatricula(warped, normGray, matGeom);
 
     // Círculos cianos de conferência do alinhamento em todas as bolhas esperadas
     const radDraw = Math.round(rPx) + 3;
@@ -755,7 +1117,7 @@ async function processCanvasSource(sourceCanvas, fileName) {
     }
 
     const readings = [];
-    const alerts = [];
+    const alerts = [...matriculaResult.alerts];
     let correctCount = 0;
     let finalGrade = 0;
 
@@ -852,6 +1214,10 @@ async function processCanvasSource(sourceCanvas, fileName) {
       id: `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
       timestamp: new Date().toISOString(),
       fileName,
+      matricula: matriculaResult.value,
+      matriculaStatus: matriculaResult.status,
+      matriculaDigits: matriculaResult.digits,
+      matriculaCropUrl: matriculaResult.cropDataUrl,
       student: "",
       examId,
       variant: variantCode,
@@ -1102,7 +1468,7 @@ function loadConfig() {
 }
 
 function persistResults() {
-  const slim = savedResults.map(({ readings, ...rest }) => rest);
+  const slim = savedResults.map(({ readings, matriculaDigits, matriculaCropUrl, ...rest }) => rest);
   localStorage.setItem(STORAGE_RESULTS_KEY, JSON.stringify(slim));
 }
 
@@ -1117,15 +1483,49 @@ function loadResults() {
 function renderLastResult(res) {
   currentRecordId = res.id;
   document.getElementById("resultCard").classList.remove("hidden");
+  const matInput = document.getElementById("matriculaInput");
+  if (matInput) matInput.value = res.matricula || "";
   document.getElementById("studentInput").value = res.student || "";
 
   document.getElementById("metricsBox").innerHTML = `
+    <div class="metric"><small>Matrícula (OCR)</small><strong>${res.matricula || "—"}</strong></div>
     <div class="metric"><small>Exame</small><strong>${res.examId}</strong></div>
     <div class="metric"><small>Variante / Cópia</small><strong>${formatVariantLabel(res.variant)} | ${res.copyCode}</strong></div>
     <div class="metric"><small>Acertos</small><strong>${res.correctCount} / ${res.totalQuestions}</strong></div>
     <div class="metric"><small>Nota Final</small><strong>${res.finalGrade.toFixed(2)} / ${res.maxGrade.toFixed(2)}</strong></div>
     <div class="metric"><small>Aproveitamento</small><strong>${res.scorePct.toFixed(1)}%</strong></div>
   `;
+
+  // Renderiza o recorte manuscrito da matrícula e chips de confiança por dígito
+  const matPreviewWrap = document.getElementById("matriculaPreviewWrap");
+  const matCropCanvas = document.getElementById("matriculaCropCanvas");
+  const matChipsEl = document.getElementById("matriculaDigitChips");
+  if (matPreviewWrap && matCropCanvas && res.matriculaCropUrl) {
+    matPreviewWrap.classList.remove("hidden");
+    const img = new Image();
+    img.onload = () => {
+      matCropCanvas.width = img.naturalWidth;
+      matCropCanvas.height = img.naturalHeight;
+      const ctx = matCropCanvas.getContext("2d");
+      ctx.drawImage(img, 0, 0);
+    };
+    img.src = res.matriculaCropUrl;
+
+    if (matChipsEl && Array.isArray(res.matriculaDigits)) {
+      matChipsEl.innerHTML = res.matriculaDigits
+        .map((d) => {
+          if (d.status === "BRANCO") {
+            return `<span class="digit-chip blank">D${d.col}: _</span>`;
+          }
+          const cls = d.status === "OK" ? "digit-chip" : "digit-chip warn";
+          const pct = Math.round((d.confidence || 0) * 100);
+          return `<span class="${cls}">${d.detected} (${pct}%)</span>`;
+        })
+        .join("");
+    }
+  } else if (matPreviewWrap) {
+    matPreviewWrap.classList.add("hidden");
+  }
 
   const alertsBox = document.getElementById("alertsBox");
   if (res.alerts.length > 0) {
@@ -1136,7 +1536,7 @@ function renderLastResult(res) {
   }
 
   const tbody = document.getElementById("detailBody");
-  tbody.innerHTML = res.readings
+  tbody.innerHTML = (res.readings || [])
     .map((r) => {
       const scStr = Object.entries(r.scores)
         .map(([k, v]) => `${k}:${v.toFixed(2)}`)
@@ -1160,7 +1560,7 @@ function renderHistory() {
 
   const tbody = document.getElementById("historyBody");
   if (savedResults.length === 0) {
-    tbody.innerHTML = `<tr><td colspan="8" style="color:var(--muted); text-align:center;">Nenhuma folha corrigida ainda.</td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="9" style="color:var(--muted); text-align:center;">Nenhuma folha corrigida ainda.</td></tr>`;
     return;
   }
 
@@ -1171,6 +1571,7 @@ function renderHistory() {
           ? `<span class="tag tag-ok">Limpa</span>`
           : `<span class="tag tag-warn">${r.alerts.length} alerta(s)</span>`;
       return `<tr>
+        <td style="font-family:monospace;">${r.matricula || "<span style='color:#9ca3af'>—</span>"}</td>
         <td>${r.student || "<span style='color:#9ca3af'>—</span>"}</td>
         <td>${r.examId}</td>
         <td>${formatVariantLabel(r.variant)}</td>
@@ -1196,7 +1597,8 @@ function renderHistory() {
 function exportCsv() {
   const esc = (v) => `"${String(v ?? "").replace(/"/g, '""')}"`;
   const header = [
-    "Aluno_Matricula",
+    "Matricula",
+    "Aluno",
     "Exame",
     "Variante",
     "Copia",
@@ -1213,9 +1615,10 @@ function exportCsv() {
   for (const r of savedResults) {
     lines.push(
       [
-        r.student,
+        r.matricula || "",
+        r.student || "",
         r.examId,
-       formatVariantLabel(r.variant),
+        formatVariantLabel(r.variant),
         r.copyCode,
         r.correctCount,
         r.totalQuestions,
@@ -1292,11 +1695,14 @@ document.addEventListener("DOMContentLoaded", async () => {
     }
     try {
       metaData = JSON.parse(await file.text());
+      const g = metaData.omr_geometry || metaData.layout_omr;
+      const qCount = metaData.weights?.length || (g && g.bubbles ? Object.keys(g.bubbles).length : "?");
+      const mDig = g?.matricula?.num_digits ? `, matrícula ${g.matricula.num_digits} dígitos` : "";
       document.getElementById("metaInfo").textContent =
-        `JSON carregado: ${metaData.exam_id || ""} (${metaData.weights?.length || "?"} questões).`;
+        `JSON carregado: ${metaData.exam_id || ""} (${qCount} questões${mDig}).`;
     } catch {
       metaData = null;
-      document.getElementById("metaInfo").textContent = "Erro ao ler exame_meta.json.";
+      document.getElementById("metaInfo").textContent = "Erro ao ler arquivo JSON de geometria.";
     }
   });
 
@@ -1343,11 +1749,15 @@ document.addEventListener("DOMContentLoaded", async () => {
 
   document.getElementById("btnSaveStudent").addEventListener("click", () => {
     if (!currentRecordId) return;
+    const matInput = document.getElementById("matriculaInput");
+    const matVal = matInput ? matInput.value.trim() : "";
     const name = document.getElementById("studentInput").value.trim();
     const rec = savedResults.find((x) => x.id === currentRecordId);
     if (rec) {
+      rec.matricula = matVal;
       rec.student = name;
       persistResults();
+      renderLastResult(rec);
       renderHistory();
       setStatus(`Identificação salva para ${rec.copyCode}.`, "ok");
     }
@@ -1366,7 +1776,7 @@ document.addEventListener("DOMContentLoaded", async () => {
 
   try {
     await waitForOpenCV();
-    document.getElementById("cvStatus").textContent = "Pronto (OpenCV + jsQR)";
+    document.getElementById("cvStatus").textContent = "Pronto (OpenCV + jsQR + IA Dígitos)";
     document.getElementById("btnCamera").disabled = false;
     document.getElementById("btnGallery").disabled = false;
     if (btnLiveCam) btnLiveCam.disabled = false;
