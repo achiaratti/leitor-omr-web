@@ -199,16 +199,8 @@
           <input id="secretInput" type="password" value="chave-secreta-professor" autocomplete="off" />
         </div>
         <div>
-          <label for="valorInput">Valor total (opcional — sobrescreve QR)</label>
-          <input id="valorInput" type="number" step="0.1" min="0.1" placeholder="Auto (QR ou 100)" />
-        </div>
-        <div>
-          <label for="choicesInput">Alternativas padrão (sem JSON)</label>
-          <input id="choicesInput" type="number" min="2" max="10" value="5" />
-        </div>
-        <div>
-          <label for="metaInput">gabarito_qrcode.json / meta (opcional)</label>
-          <input id="metaInput" type="file" accept=".json,application/json" />
+          <label for="summaryTxtInput">Arquivo de resumo da prova (.txt — opcional)</label>
+          <input id="summaryTxtInput" type="file" accept=".txt,text/plain" />
         </div>
       </div>
       <div id="metaInfo" style="margin-top:8px; font-size:0.82rem; color:var(--muted);"></div>

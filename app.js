@@ -43,8 +43,8 @@ const MIN_GAP_TOP2 = 0.11;
 
 const STORAGE_RESULTS_KEY = "omr_saved_results_v1";
 const STORAGE_CONFIG_KEY = "omr_config_v1";
+const DEFAULT_CHOICES = 5;
 
-let metaData = null;
 let savedResults = [];
 let currentRecordId = null;
 
@@ -1050,13 +1050,6 @@ function loadImageToCanvas(file) {
 
 async function processCanvasSource(sourceCanvas, fileName) {
   const secret = document.getElementById("secretInput").value;
-  const valorRaw = document.getElementById("valorInput").value.trim();
-  const overrideValue = valorRaw ? Number(valorRaw) : null;
-  const defaultChoices = Math.max(2, Math.min(10, Number(document.getElementById("choicesInput").value) || 5));
-
-  if (overrideValue !== null && (!Number.isFinite(overrideValue) || overrideValue <= 0)) {
-    throw new Error("O valor total informado deve ser maior que zero.");
-  }
 
   const srcMat = cv.imread(sourceCanvas);
   let warped = null;
@@ -1079,15 +1072,11 @@ async function processCanvasSource(sourceCanvas, fileName) {
     const { maxGrade, pointsPerQ } = resolveGradingScale(
       qrWeights,
       qrExamValue,
-      metaData,
-      overrideValue
+      null,
+      null
     );
 
-    const metaGeom = metaData ? metaData.omr_geometry || metaData.layout_omr || null : null;
-    const geom =
-      metaGeom && Object.keys(metaGeom.bubbles || {}).length === numQuestions
-        ? metaGeom
-        : fallbackBubbleLayout(numQuestions, defaultChoices);
+    const geom = fallbackBubbleLayout(numQuestions, DEFAULT_CHOICES);
 
     const bubblesMap = geom.bubbles;
     const rBubbleU =
@@ -1451,8 +1440,6 @@ function setStatus(msg, type = "") {
 function saveConfig() {
   const cfg = {
     secret: document.getElementById("secretInput").value,
-    valor: document.getElementById("valorInput").value,
-    choices: document.getElementById("choicesInput").value,
   };
   localStorage.setItem(STORAGE_CONFIG_KEY, JSON.stringify(cfg));
 }
@@ -1462,9 +1449,30 @@ function loadConfig() {
     const cfg = JSON.parse(localStorage.getItem(STORAGE_CONFIG_KEY) || "null");
     if (!cfg) return;
     if (cfg.secret !== undefined) document.getElementById("secretInput").value = cfg.secret;
-    if (cfg.valor !== undefined) document.getElementById("valorInput").value = cfg.valor;
-    if (cfg.choices !== undefined) document.getElementById("choicesInput").value = cfg.choices;
   } catch {}
+}
+
+function decodeBase64Utf8(b64Raw) {
+  const cleaned = String(b64Raw || "").trim();
+  if (!cleaned) throw new Error("Chave vazia no arquivo .txt.");
+  const bin = atob(cleaned);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+}
+
+function parseSummaryTxt(text) {
+  const clean = String(text || "").replace(/^\uFEFF/, "");
+  const keyMatch = clean.match(/^\s*Chave(?:\s*\([^)]*\))?\s*:\s*(.+?)\s*$/im);
+  if (!keyMatch || !keyMatch[1]) {
+    throw new Error("Campo 'Chave' não encontrado no arquivo .txt.");
+  }
+  const secret = decodeBase64Utf8(keyMatch[1]);
+  const idMatch = clean.match(/^\s*ID\s+da\s+prova\s*:\s*(.+?)\s*$/im);
+  return {
+    secret,
+    examId: idMatch ? idMatch[1].trim() : "",
+  };
 }
 
 function persistResults() {
@@ -1682,27 +1690,25 @@ document.addEventListener("DOMContentLoaded", async () => {
   loadResults();
   renderHistory();
 
-  ["secretInput", "valorInput", "choicesInput"].forEach((id) => {
-    document.getElementById(id).addEventListener("change", saveConfig);
-  });
+  document.getElementById("secretInput").addEventListener("change", saveConfig);
 
-  document.getElementById("metaInput").addEventListener("change", async (e) => {
+  document.getElementById("summaryTxtInput").addEventListener("change", async (e) => {
     const file = e.target.files?.[0];
+    const infoEl = document.getElementById("metaInfo");
     if (!file) {
-      metaData = null;
-      document.getElementById("metaInfo").textContent = "";
+      infoEl.textContent = "";
       return;
     }
     try {
-      metaData = JSON.parse(await file.text());
-      const g = metaData.omr_geometry || metaData.layout_omr;
-      const qCount = metaData.weights?.length || (g && g.bubbles ? Object.keys(g.bubbles).length : "?");
-      const mDig = g?.matricula?.num_digits ? `, matrícula ${g.matricula.num_digits} dígitos` : "";
-      document.getElementById("metaInfo").textContent =
-        `JSON carregado: ${metaData.exam_id || ""} (${qCount} questões${mDig}).`;
-    } catch {
-      metaData = null;
-      document.getElementById("metaInfo").textContent = "Erro ao ler arquivo JSON de geometria.";
+      const parsed = parseSummaryTxt(await file.text());
+      document.getElementById("secretInput").value = parsed.secret;
+      saveConfig();
+      const idLabel = parsed.examId ? ` (${parsed.examId})` : "";
+      infoEl.textContent = `Resumo carregado${idLabel}: chave aplicada automaticamente.`;
+      infoEl.style.color = "var(--ok)";
+    } catch (err) {
+      infoEl.textContent = `Erro ao ler resumo .txt: ${err.message || err}`;
+      infoEl.style.color = "var(--err)";
     }
   });
 
